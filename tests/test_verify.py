@@ -1,7 +1,7 @@
 import json
 import math
 
-from slicing.spec import SliceSpec
+from slicing.spec import QueueConfig, SliceSpec
 from slicing.verify import Result, ping_p95_ms, qos_command, received_mbps
 
 
@@ -82,3 +82,9 @@ def test_result_latency_target():
     assert not Result(spec, 5.0, latency_ms=12.0).passed
     assert not Result(spec, 0.5, latency_ms=2.5).passed  # bandwidth still checked
     assert Result(make_slice(), 9.0).passed  # no latency target, nothing to check
+
+
+def test_qos_command_uses_the_queue_config_when_given():
+    queues = {"s": QueueConfig(min_mbps=1.2, max_mbps=1.3)}
+    cmd = " ".join(qos_command("s1-eth3", [make_slice(min_bandwidth_mbps=1)], queues))
+    assert "other-config:min-rate=1200000 other-config:max-rate=1300000" in cmd

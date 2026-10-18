@@ -26,8 +26,8 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from slicing.config import wire_mbps
-from slicing.spec import SliceSpec, load_slices
+from slicing.config import default_queue
+from slicing.spec import QueueConfig, SliceSpec, load_slice_file
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,11 +70,17 @@ class Result:
 # ------------------------------------------------------------------ pure parts
 
 
-def qos_command(port: str, slices: list[SliceSpec], link_mbps: float = LINK_MBPS) -> list[str]:
+def qos_command(
+    port: str,
+    slices: list[SliceSpec],
+    queues: dict[str, QueueConfig] | None = None,
+    link_mbps: float = LINK_MBPS,
+) -> list[str]:
     """ovs-vsctl command: queue 0 = best effort, one guaranteed queue per slice.
 
-    Slice targets are data rates; queue rates are scaled up for header overhead.
+    Uses the slice's queue config when given, otherwise derives it from the targets.
     """
+    queues = queues or {}
     link = int(link_mbps * 1e6)
     queue_refs = ["queues:0=@q0"] + [f"queues:{s.queue_id}=@q{s.queue_id}" for s in slices]
     cmd = ["ovs-vsctl", "--", "set", "port", port, "qos=@qos"]
@@ -82,10 +88,8 @@ def qos_command(port: str, slices: list[SliceSpec], link_mbps: float = LINK_MBPS
     cmd += queue_refs
     cmd += ["--", "--id=@q0", "create", "queue", f"other-config:max-rate={link}"]
     for s in slices:
-        floor = int(wire_mbps(s.min_bandwidth_mbps, link_mbps) * 1e6)
-        cap = (
-            int(wire_mbps(s.max_bandwidth_mbps, link_mbps) * 1e6) if s.max_bandwidth_mbps else link
-        )
+        q = queues.get(s.name) or default_queue(s, link_mbps)
+        floor, cap = int(q.min_mbps * 1e6), int(q.max_mbps * 1e6)
         cmd += ["--", f"--id=@q{s.queue_id}", "create", "queue"]
         cmd += [f"other-config:min-rate={floor}", f"other-config:max-rate={cap}"]
     return cmd
@@ -201,7 +205,12 @@ def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], 
     return results, flood_mbps
 
 
-def run(slices_file: Path, slices: list[SliceSpec], duration: int) -> tuple[list[Result], float]:
+def run(
+    slices_file: Path,
+    slices: list[SliceSpec],
+    duration: int,
+    queues: dict[str, QueueConfig] | None = None,
+) -> tuple[list[Result], float]:
     from mininet.clean import cleanup
     from mininet.log import setLogLevel
     from mininet.net import Mininet
@@ -218,7 +227,8 @@ def run(slices_file: Path, slices: list[SliceSpec], duration: int) -> tuple[list
     try:
         net.start()
         net.waitConnected(timeout=10)
-        subprocess.run(qos_command(BOTTLENECK_PORT, slices), check=True, stdout=subprocess.DEVNULL)
+        qos = qos_command(BOTTLENECK_PORT, slices, queues)
+        subprocess.run(qos, check=True, stdout=subprocess.DEVNULL)
         if net.pingAll(timeout=1) > 0:
             raise RuntimeError("hosts cannot reach each other, see " + str(RYU_LOG))
         console.print(f"measuring {len(slices)} slice(s) for {duration}s under a UDP flood...")
@@ -239,7 +249,7 @@ def print_results(results: list[Result], flood_mbps: float) -> None:
     for r in results:
         target = f">= {r.spec.min_bandwidth_mbps:g}"
         if r.spec.max_bandwidth_mbps is not None:
-            target += f", <= {r.spec.max_bandwidth_mbps:g}"
+            target += f", <= {r.spec.max_bandwidth_mbps:g} +{CAP_TOLERANCE - 1:.0%}"
         bandwidth = f"{r.measured_mbps:.2f} Mbit/s ({target})"
         latency = "-"
         if r.spec.max_latency_ms is not None:
@@ -264,8 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     if os.geteuid() != 0:
         sys.exit("needs root (Mininet): use `make verify` or sudo")
 
-    slices = load_slices(args.slices_file)
-    results, flood_mbps = run(args.slices_file, slices, args.duration)
+    slice_file = load_slice_file(args.slices_file)
+    results, flood_mbps = run(args.slices_file, slice_file.slices, args.duration, slice_file.queues)
     print_results(results, flood_mbps)
     return 0 if all(r.passed for r in results) else 1
 

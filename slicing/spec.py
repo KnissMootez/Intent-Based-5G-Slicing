@@ -1,6 +1,9 @@
 """Slice specs: the structured form of an intent.
 
-The agent writes them, the controller applies them, the verifier checks them.
+Two separate things live in a slice file:
+- specs: the targets the user asked for, as data rates. Never changed by repair.
+- queues: how the OVS queue is configured, as wire rates. The repair loop tunes
+  these; when absent, they are derived from the targets (slicing.config).
 """
 
 from ipaddress import IPv4Address
@@ -32,8 +35,22 @@ class SliceSpec(BaseModel):
         return self
 
 
+class QueueConfig(BaseModel):
+    """OVS HTB queue rates in Mbit/s on the wire (headers included)."""
+
+    min_mbps: float = Field(gt=0, description="guaranteed rate")
+    max_mbps: float = Field(gt=0, description="ceiling")
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.max_mbps < self.min_mbps:
+            raise ValueError("queue max_mbps must be >= min_mbps")
+        return self
+
+
 class SliceFile(BaseModel):
     slices: list[SliceSpec]
+    queues: dict[str, QueueConfig] = Field(default_factory=dict, description="by slice name")
 
     @model_validator(mode="after")
     def _unique(self):
@@ -41,8 +58,15 @@ class SliceFile(BaseModel):
             values = [getattr(s, field) for s in self.slices]
             if len(values) != len(set(values)):
                 raise ValueError(f"duplicate slice {field}")
+        unknown = set(self.queues) - {s.name for s in self.slices}
+        if unknown:
+            raise ValueError(f"queue config for unknown slice: {sorted(unknown)}")
         return self
 
 
+def load_slice_file(path: str | Path) -> SliceFile:
+    return SliceFile.model_validate_json(Path(path).read_text())
+
+
 def load_slices(path: str | Path) -> list[SliceSpec]:
-    return SliceFile.model_validate_json(Path(path).read_text()).slices
+    return load_slice_file(path).slices

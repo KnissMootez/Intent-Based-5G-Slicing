@@ -1,4 +1,4 @@
-.PHONY: setup lint format test test-integration controller verify clean-mininet
+.PHONY: setup lint format test test-integration controller verify agent clean-mininet
 
 RYU_VENV ?= $(HOME)/.venvs/5g-slicing-ryu
 SLICES ?= slices/stage1.json
@@ -23,6 +23,9 @@ controller:       ## start the slicing controller (Ryu, OpenFlow 1.3)
 
 verify:           ## measure every slice in $(SLICES) under contention (needs sudo)
 	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) python -m slicing.verify $(SLICES)
+
+agent:            ## intent -> verified slice with self-repair: make agent INTENT="..."
+	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) python -m slicing.agent "$(INTENT)"
 
 clean-mininet:    ## clean up after a crashed Mininet run (also kills ryu-manager)
 	sudo mn -c
