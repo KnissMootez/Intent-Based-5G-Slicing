@@ -1,0 +1,11 @@
+{
+  "python.venvFolders": [".venvs"],
+  "python.terminal.activateEnvironment": false,
+  "python.testing.pytestEnabled": true,
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.formatOnSave": true
+  },
+  "files.eol": "\n",
+  "terminal.integrated.defaultProfile.windows": "Ubuntu (WSL)"
+}

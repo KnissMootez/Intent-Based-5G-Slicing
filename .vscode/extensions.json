@@ -1,0 +1,11 @@
+{
+  "recommendations": [
+    "ms-vscode-remote.remote-wsl",
+    "ms-python.python",
+    "charliermarsh.ruff",
+    "ms-azuretools.vscode-containers",
+    "hashicorp.terraform",
+    "github.vscode-github-actions",
+    "mkhl.direnv"
+  ]
+}

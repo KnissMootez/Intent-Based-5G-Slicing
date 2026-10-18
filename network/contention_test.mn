@@ -1,0 +1,8 @@
+sh bash network/qos_stage1.sh
+h2 iperf -s &
+h4 iperf -s &
+sh sleep 1
+h3 iperf -c 10.0.0.4 -t 10 > /tmp/h3.log &
+h1 iperf -c 10.0.0.2 -t 10
+sh sleep 3
+sh echo "--- competing flow h3 -> h4:" && tail -1 /tmp/h3.log

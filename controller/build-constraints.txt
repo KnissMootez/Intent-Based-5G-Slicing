@@ -1,0 +1,2 @@
+# Ryu's setup.py uses setuptools APIs removed in 58+
+setuptools<58

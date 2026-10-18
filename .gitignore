@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Secrets
+.env
+*.pem
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+
+# Mininet / measurements
+*.pcap
+results/raw/
+
+# Editors / OS
+.idea/
+.DS_Store
+Thumbs.db
+
+# AI assistant files
+CLAUDE.md
+.claude/

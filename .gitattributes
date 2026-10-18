@@ -1,0 +1,4 @@
+# Repo is edited on Windows but runs on Linux: keep LF everywhere
+* text=auto eol=lf
+*.png binary
+*.jpg binary

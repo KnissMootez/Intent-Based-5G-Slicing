@@ -1,0 +1,5 @@
+# Ryu SDN controller (OpenFlow 1.3). Runs in its own Python 3.9 environment:
+# Ryu 4.34 (2020, unmaintained) breaks on newer eventlet/dnspython/setuptools.
+ryu==4.34
+eventlet==0.30.2
+dnspython<2.3
