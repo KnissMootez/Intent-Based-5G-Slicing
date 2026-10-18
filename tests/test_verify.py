@@ -23,8 +23,24 @@ def test_qos_command_creates_best_effort_and_one_queue_per_slice():
     assert "set port s1-eth3 qos=@qos" in cmd
     assert "type=linux-htb other-config:max-rate=10000000" in cmd
     assert "queues:0=@q0 queues:1=@q1 queues:2=@q2" in cmd
-    assert "--id=@q1 create queue other-config:min-rate=7000000" in cmd
-    assert "--id=@q2 create queue other-config:min-rate=1500000" in cmd
+    assert "--id=@q1 create queue other-config:min-rate=7319060" in cmd  # 7 * 1514/1448
+    assert "--id=@q2 create queue other-config:min-rate=1568370" in cmd
+    assert "min-rate=7319060 other-config:max-rate=10000000" in cmd  # no cap: whole link
+
+
+def test_qos_command_caps_a_slice_at_its_max():
+    cmd = " ".join(qos_command("s1-eth3", [make_slice(min_bandwidth_mbps=1, max_bandwidth_mbps=2)]))
+    # 1 and 2 Mbit/s of data -> 1.046 and 2.091 Mbit/s on the wire
+    assert (
+        "--id=@q1 create queue other-config:min-rate=1045580 other-config:max-rate=2091160" in cmd
+    )
+
+
+def test_result_fails_above_the_cap():
+    spec = make_slice(min_bandwidth_mbps=1, max_bandwidth_mbps=2)
+    assert Result(spec, 1.9).passed
+    assert Result(spec, 2.05).passed  # within measurement tolerance
+    assert not Result(spec, 9.3).passed
 
 
 def test_received_mbps_tcp_uses_receiver_side():

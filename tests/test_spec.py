@@ -30,6 +30,7 @@ def test_stage1_slice_file_is_valid():
         {"min_bandwidth_mbps": 0},
         {"queue_id": 0},  # best-effort queue
         {"name": ""},
+        {"max_bandwidth_mbps": 3},  # cap below the guaranteed floor
     ],
 )
 def test_invalid_slice_is_rejected(override):

@@ -40,6 +40,16 @@ Rules:
 - Use refuse when it cannot: unknown hosts, bandwidth above the link capacity,
   contradictory targets, or not a slicing request. Explain why in one sentence.
 - Never invent targets the user stated differently. Convert units (Gbps, kbps, s) yourself.
+- In explanation, tell the user plainly what you configured, which values you assumed
+  because the request did not state them, and anything in the request you did not
+  implement. Do not claim the slice is verified: it is measured after you answer.
+- "max", "cap", "limit", "at most" refer to max_bandwidth_mbps; "guaranteed", "at least"
+  and plain bandwidth figures refer to min_bandwidth_mbps. If only a maximum is given,
+  set the minimum to the slice type's typical value, but at most half the maximum,
+  so the slice has a range to work in. Never set minimum and maximum equal unless the
+  user explicitly asks for an exact rate.
+- Bandwidths are data rates. Do not add anything for protocol headers: the system
+  converts data rates to wire rates itself.
 """
 
 TOOLS = [
@@ -55,13 +65,29 @@ TOOLS = [
                     "slice_type": {"type": "string", "enum": ["URLLC", "eMBB", "mMTC"]},
                     "src_host": {"type": "string", "enum": list(SLICE_HOSTS)},
                     "dst_host": {"type": "string", "enum": list(SLICE_HOSTS)},
-                    "min_bandwidth_mbps": {"type": "number"},
+                    "min_bandwidth_mbps": {"type": "number", "description": "guaranteed floor"},
+                    "max_bandwidth_mbps": {
+                        "type": "number",
+                        "description": "cap; leave out if the request sets no maximum",
+                    },
                     "max_latency_ms": {
                         "type": "number",
                         "description": "leave out if the request has no latency target",
                     },
+                    "explanation": {
+                        "type": "string",
+                        "description": "2-3 sentences for the user: what you set up, what you "
+                        "assumed, what you did not implement",
+                    },
                 },
-                "required": ["name", "slice_type", "src_host", "dst_host", "min_bandwidth_mbps"],
+                "required": [
+                    "name",
+                    "slice_type",
+                    "src_host",
+                    "dst_host",
+                    "min_bandwidth_mbps",
+                    "explanation",
+                ],
             },
         },
     },
@@ -98,6 +124,7 @@ def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusa
             dst_ip=SLICE_HOSTS[args["dst_host"]],
             queue_id=queue_id,
             min_bandwidth_mbps=args["min_bandwidth_mbps"],
+            max_bandwidth_mbps=args.get("max_bandwidth_mbps"),
             max_latency_ms=args.get("max_latency_ms"),
         )
     except KeyError as e:
@@ -107,7 +134,8 @@ def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusa
         return Refusal(f"model produced an invalid spec: {err['msg']} (got {err['input']!r})")
 
 
-def parse_intent(intent: str) -> SliceSpec | Refusal:
+def parse_intent(intent: str) -> tuple[SliceSpec | Refusal, str]:
+    """Returns the spec (or refusal) and the model's own explanation of what it did."""
     response = llm.client().chat.completions.create(
         model=llm.model(),
         messages=[
@@ -120,9 +148,10 @@ def parse_intent(intent: str) -> SliceSpec | Refusal:
     )
     calls = response.choices[0].message.tool_calls
     if not calls:
-        return Refusal("model did not call a tool")
+        return Refusal("model did not call a tool"), ""
     call = calls[0].function
-    return to_spec(call.name, json.loads(call.arguments))
+    args = json.loads(call.arguments)
+    return to_spec(call.name, args), args.get("explanation", "")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -133,12 +162,13 @@ def main(argv: list[str] | None = None) -> int:
 
     load_dotenv()
     console = Console()
-    result = parse_intent(args.intent)
+    result, explanation = parse_intent(args.intent)
 
     if isinstance(result, Refusal):
         console.print(f"[yellow]REFUSED:[/] {result.reason}")
         return 1
 
+    console.print(f"[bold cyan]AI:[/] {explanation}\n")
     slice_file = SliceFile(slices=[result])
     console.print_json(slice_file.model_dump_json())
     if args.out:

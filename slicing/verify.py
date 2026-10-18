@@ -26,6 +26,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
+from slicing.config import wire_mbps
 from slicing.spec import SliceSpec, load_slices
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +38,7 @@ COMPETITOR = ("10.0.0.3", "10.0.0.4")  # best-effort flood, never part of a slic
 COMPETITOR_PORT = 5300
 SLICE_BASE_PORT = 5201
 PING_INTERVAL_S = 0.2
+CAP_TOLERANCE = 1.05  # measurement noise allowed above a bandwidth cap
 RYU_LOG = Path("/tmp/verify-ryu.log")
 
 console = Console()
@@ -50,7 +52,9 @@ class Result:
 
     @property
     def bandwidth_ok(self) -> bool:
-        return self.measured_mbps >= self.spec.min_bandwidth_mbps
+        cap = self.spec.max_bandwidth_mbps
+        under_cap = cap is None or self.measured_mbps <= cap * CAP_TOLERANCE
+        return self.measured_mbps >= self.spec.min_bandwidth_mbps and under_cap
 
     @property
     def latency_ok(self) -> bool:
@@ -67,7 +71,10 @@ class Result:
 
 
 def qos_command(port: str, slices: list[SliceSpec], link_mbps: float = LINK_MBPS) -> list[str]:
-    """ovs-vsctl command: queue 0 = best effort, one guaranteed queue per slice."""
+    """ovs-vsctl command: queue 0 = best effort, one guaranteed queue per slice.
+
+    Slice targets are data rates; queue rates are scaled up for header overhead.
+    """
     link = int(link_mbps * 1e6)
     queue_refs = ["queues:0=@q0"] + [f"queues:{s.queue_id}=@q{s.queue_id}" for s in slices]
     cmd = ["ovs-vsctl", "--", "set", "port", port, "qos=@qos"]
@@ -75,9 +82,12 @@ def qos_command(port: str, slices: list[SliceSpec], link_mbps: float = LINK_MBPS
     cmd += queue_refs
     cmd += ["--", "--id=@q0", "create", "queue", f"other-config:max-rate={link}"]
     for s in slices:
-        rate = int(s.min_bandwidth_mbps * 1e6)
+        floor = int(wire_mbps(s.min_bandwidth_mbps, link_mbps) * 1e6)
+        cap = (
+            int(wire_mbps(s.max_bandwidth_mbps, link_mbps) * 1e6) if s.max_bandwidth_mbps else link
+        )
         cmd += ["--", f"--id=@q{s.queue_id}", "create", "queue"]
-        cmd += [f"other-config:min-rate={rate}", f"other-config:max-rate={link}"]
+        cmd += [f"other-config:min-rate={floor}", f"other-config:max-rate={cap}"]
     return cmd
 
 
@@ -227,7 +237,10 @@ def print_results(results: list[Result], flood_mbps: float) -> None:
     for col in ("slice", "path", "bandwidth", "latency p95", "result"):
         table.add_column(col)
     for r in results:
-        bandwidth = f"{r.measured_mbps:.2f} Mbit/s (>= {r.spec.min_bandwidth_mbps:g})"
+        target = f">= {r.spec.min_bandwidth_mbps:g}"
+        if r.spec.max_bandwidth_mbps is not None:
+            target += f", <= {r.spec.max_bandwidth_mbps:g}"
+        bandwidth = f"{r.measured_mbps:.2f} Mbit/s ({target})"
         latency = "-"
         if r.spec.max_latency_ms is not None:
             latency = f"{r.latency_ms:.1f} ms (<= {r.spec.max_latency_ms:g})"

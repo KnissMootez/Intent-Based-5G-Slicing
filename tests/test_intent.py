@@ -43,3 +43,9 @@ def test_invalid_values_become_a_refusal():
 
 def test_unknown_tool_becomes_a_refusal():
     assert isinstance(to_spec("delete_network", {}), Refusal)
+
+
+def test_bandwidth_cap_is_passed_through():
+    spec = to_spec("create_slice", {**SURGERY, "max_bandwidth_mbps": 2})
+    assert spec.max_bandwidth_mbps == 2
+    assert to_spec("create_slice", SURGERY).max_bandwidth_mbps is None
