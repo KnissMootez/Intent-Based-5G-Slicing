@@ -1,0 +1,151 @@
+"""Intent -> slice spec: the LLM extracts targets from plain language.
+
+The LLM only fills in a tool call (hosts, targets) or refuses. Code maps hosts
+to IPs, assigns the queue, and validates everything with SliceSpec, so a
+hallucinated host or a negative bandwidth never reaches the network.
+
+    python -m slicing.intent "remote surgery from h1 to h2, under 10 ms"
+"""
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+from pydantic import ValidationError
+from rich.console import Console
+
+from slicing import llm
+from slicing.spec import SliceFile, SliceSpec
+
+# Hosts a slice can use. h3/h4 are reserved for best-effort background traffic.
+SLICE_HOSTS = {"h1": "10.0.0.1", "h2": "10.0.0.2"}
+LINK_MBPS = 10
+
+SYSTEM_PROMPT = f"""You configure network slices on an SDN transport network.
+Turn the user's request into exactly one tool call.
+
+Network: one shared bottleneck link of {LINK_MBPS} Mbit/s.
+Hosts available for slices: {", ".join(SLICE_HOSTS)}. h3 and h4 carry background traffic only.
+
+Slice types, for choosing sensible values when the request is vague:
+- URLLC (remote surgery, industrial control): strict latency, small bandwidth (~1 Mbit/s).
+- eMBB (video streaming): large guaranteed bandwidth, no strict latency.
+- mMTC (IoT sensors): very small bandwidth, no strict latency.
+
+Rules:
+- Use create_slice when the request can be met on this network.
+- Use refuse when it cannot: unknown hosts, bandwidth above the link capacity,
+  contradictory targets, or not a slicing request. Explain why in one sentence.
+- Never invent targets the user stated differently. Convert units (Gbps, kbps, s) yourself.
+"""
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "create_slice",
+            "description": "Create a network slice between two hosts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "short kebab-case name"},
+                    "slice_type": {"type": "string", "enum": ["URLLC", "eMBB", "mMTC"]},
+                    "src_host": {"type": "string", "enum": list(SLICE_HOSTS)},
+                    "dst_host": {"type": "string", "enum": list(SLICE_HOSTS)},
+                    "min_bandwidth_mbps": {"type": "number"},
+                    "max_latency_ms": {
+                        "type": "number",
+                        "description": "leave out if the request has no latency target",
+                    },
+                },
+                "required": ["name", "slice_type", "src_host", "dst_host", "min_bandwidth_mbps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "refuse",
+            "description": "Refuse a request that cannot or should not be implemented.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string"}},
+                "required": ["reason"],
+            },
+        },
+    },
+]
+
+
+@dataclass
+class Refusal:
+    reason: str
+
+
+def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusal:
+    """Turn the LLM's tool call into a validated spec (or a refusal)."""
+    if tool_name == "refuse":
+        return Refusal(args.get("reason", "no reason given"))
+    if tool_name != "create_slice":
+        return Refusal(f"model called an unknown tool: {tool_name}")
+    try:
+        return SliceSpec(
+            name=args["name"],
+            src_ip=SLICE_HOSTS[args["src_host"]],
+            dst_ip=SLICE_HOSTS[args["dst_host"]],
+            queue_id=queue_id,
+            min_bandwidth_mbps=args["min_bandwidth_mbps"],
+            max_latency_ms=args.get("max_latency_ms"),
+        )
+    except KeyError as e:
+        return Refusal(f"model used an unknown host or left out a field: {e}")
+    except ValidationError as e:
+        err = e.errors()[0]
+        return Refusal(f"model produced an invalid spec: {err['msg']} (got {err['input']!r})")
+
+
+def parse_intent(intent: str) -> SliceSpec | Refusal:
+    response = llm.client().chat.completions.create(
+        model=llm.model(),
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": intent},
+        ],
+        tools=TOOLS,
+        tool_choice="required",
+        temperature=0,
+    )
+    calls = response.choices[0].message.tool_calls
+    if not calls:
+        return Refusal("model did not call a tool")
+    call = calls[0].function
+    return to_spec(call.name, json.loads(call.arguments))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Turn a slicing intent into a slice spec")
+    parser.add_argument("intent")
+    parser.add_argument("--out", type=Path, help="write the slice file here")
+    args = parser.parse_args(argv)
+
+    load_dotenv()
+    console = Console()
+    result = parse_intent(args.intent)
+
+    if isinstance(result, Refusal):
+        console.print(f"[yellow]REFUSED:[/] {result.reason}")
+        return 1
+
+    slice_file = SliceFile(slices=[result])
+    console.print_json(slice_file.model_dump_json())
+    if args.out:
+        args.out.write_text(slice_file.model_dump_json(indent=2) + "\n")
+        console.print(f"written to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

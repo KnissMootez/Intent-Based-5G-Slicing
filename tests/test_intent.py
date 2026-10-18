@@ -1,0 +1,45 @@
+from slicing.intent import Refusal, to_spec
+from slicing.spec import SliceSpec
+
+SURGERY = {
+    "name": "remote-surgery",
+    "slice_type": "URLLC",
+    "src_host": "h1",
+    "dst_host": "h2",
+    "min_bandwidth_mbps": 1,
+    "max_latency_ms": 10,
+}
+
+
+def test_create_slice_maps_hosts_to_ips():
+    spec = to_spec("create_slice", SURGERY)
+    assert isinstance(spec, SliceSpec)
+    assert str(spec.src_ip) == "10.0.0.1"
+    assert str(spec.dst_ip) == "10.0.0.2"
+    assert spec.max_latency_ms == 10
+    assert spec.queue_id == 1
+
+
+def test_no_latency_target_stays_none():
+    spec = to_spec("create_slice", {**SURGERY, "max_latency_ms": None})
+    assert spec.max_latency_ms is None
+
+
+def test_refuse_passes_the_reason_through():
+    result = to_spec("refuse", {"reason": "link is only 10 Mbit/s"})
+    assert result == Refusal("link is only 10 Mbit/s")
+
+
+def test_hallucinated_host_becomes_a_refusal():
+    result = to_spec("create_slice", {**SURGERY, "dst_host": "h9"})
+    assert isinstance(result, Refusal)
+    assert "h9" in result.reason
+
+
+def test_invalid_values_become_a_refusal():
+    assert isinstance(to_spec("create_slice", {**SURGERY, "min_bandwidth_mbps": -5}), Refusal)
+    assert isinstance(to_spec("create_slice", {**SURGERY, "dst_host": "h1"}), Refusal)
+
+
+def test_unknown_tool_becomes_a_refusal():
+    assert isinstance(to_spec("delete_network", {}), Refusal)

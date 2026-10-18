@@ -1,0 +1,12 @@
+{
+  "slices": [
+    {
+      "name": "urllc-demo",
+      "src_ip": "10.0.0.1",
+      "dst_ip": "10.0.0.2",
+      "queue_id": 1,
+      "min_bandwidth_mbps": 1,
+      "max_latency_ms": 10
+    }
+  ]
+}

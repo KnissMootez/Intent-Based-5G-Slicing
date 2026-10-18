@@ -15,6 +15,7 @@ class SliceSpec(BaseModel):
     dst_ip: IPv4Address
     queue_id: int = Field(ge=1, description="OVS queue; 0 is reserved for best effort")
     min_bandwidth_mbps: float = Field(gt=0)
+    max_latency_ms: float | None = Field(default=None, gt=0, description="p95 round-trip time")
 
     @model_validator(mode="after")
     def _distinct_endpoints(self):

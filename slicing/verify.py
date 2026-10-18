@@ -1,16 +1,21 @@
 """Verify slice specs by measurement.
 
 Builds the dumbbell network, starts the slicing controller with the slices,
-configures the OVS queues, then measures every slice at the same time while a
-best-effort UDP flood (h3 -> h4) saturates the bottleneck.
-Exit code 0 only if every slice meets its target.
+configures the OVS queues, then measures every slice while a best-effort UDP
+flood (h3 -> h4) saturates the bottleneck, in two phases:
+  1. latency: ping each slice (p95 RTT, a lost ping counts as infinitely late)
+  2. bandwidth: iperf3 on every slice at the same time
+Separate phases, so a slice's own bulk test does not delay its pings.
+Exit code 0 only if every slice meets every target.
 
     make verify SLICES=slices/stage1.json
 """
 
 import argparse
 import json
+import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -31,6 +36,7 @@ OF_PORT = 6654  # leaves 6653 free for a manually started controller
 COMPETITOR = ("10.0.0.3", "10.0.0.4")  # best-effort flood, never part of a slice
 COMPETITOR_PORT = 5300
 SLICE_BASE_PORT = 5201
+PING_INTERVAL_S = 0.2
 RYU_LOG = Path("/tmp/verify-ryu.log")
 
 console = Console()
@@ -40,10 +46,21 @@ console = Console()
 class Result:
     spec: SliceSpec
     measured_mbps: float
+    latency_ms: float | None = None  # p95 RTT, only measured if the spec has a target
+
+    @property
+    def bandwidth_ok(self) -> bool:
+        return self.measured_mbps >= self.spec.min_bandwidth_mbps
+
+    @property
+    def latency_ok(self) -> bool:
+        if self.spec.max_latency_ms is None:
+            return True
+        return self.latency_ms is not None and self.latency_ms <= self.spec.max_latency_ms
 
     @property
     def passed(self) -> bool:
-        return self.measured_mbps >= self.spec.min_bandwidth_mbps
+        return self.bandwidth_ok and self.latency_ok
 
 
 # ------------------------------------------------------------------ pure parts
@@ -71,6 +88,15 @@ def received_mbps(iperf3_json: str) -> float:
         return end["sum_received"]["bits_per_second"] / 1e6
     udp = end["sum"]  # UDP: sent rate minus what the receiver reported lost
     return udp["bits_per_second"] * (1 - udp["lost_percent"] / 100) / 1e6
+
+
+def ping_p95_ms(ping_output: str, sent: int) -> float:
+    """95th percentile RTT from `ping` output; lost replies count as infinite."""
+    rtts = sorted(float(t) for t in re.findall(r"time=([\d.]+) ms", ping_output))
+    rtts += [math.inf] * (sent - len(rtts))
+    if not rtts:
+        return math.inf
+    return rtts[math.ceil(0.95 * len(rtts)) - 1]
 
 
 # ------------------------------------------------------------- network parts
@@ -101,34 +127,67 @@ def start_controller(slices_file: Path) -> subprocess.Popen:
     return proc
 
 
-def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], float]:
-    """Returns slice results and the throughput the best-effort flood got."""
-    hosts = {h.IP(): h for h in net.hosts}
+def start_flood(hosts: dict, duration: int):
+    """Best-effort UDP flood at twice the link rate. Returns (server, client)."""
     src, dst = (hosts[ip] for ip in COMPETITOR)
+    server = dst.popen(["iperf3", "-s", "-1", "-p", str(COMPETITOR_PORT)])
+    time.sleep(0.5)
+    rate = f"{2 * LINK_MBPS}M"
+    client = src.popen(
+        ["iperf3", "-c", dst.IP(), "-p", str(COMPETITOR_PORT), "-u", "-b", rate]
+        + ["-t", str(duration), "-J"]
+    )
+    return server, client
 
-    servers = [dst.popen(["iperf3", "-s", "-1", "-p", str(COMPETITOR_PORT)])]
+
+def measure_latency(hosts: dict, slices: list[SliceSpec], duration: int) -> dict[str, float]:
+    targets = [s for s in slices if s.max_latency_ms is not None]
+    if not targets:
+        return {}
+    server, flood = start_flood(hosts, duration + 1)
+    time.sleep(1)  # let the flood fill the best-effort queue first
+    count = int(duration / PING_INTERVAL_S)
+    pings = {
+        s.name: hosts[str(s.src_ip)].popen(
+            ["ping", "-i", str(PING_INTERVAL_S), "-c", str(count), "-W", "1", str(s.dst_ip)]
+        )
+        for s in targets
+    }
+    latency = {name: ping_p95_ms(p.communicate()[0].decode(), count) for name, p in pings.items()}
+    flood.communicate()
+    server.kill()
+    return latency
+
+
+def measure_bandwidth(
+    hosts: dict, slices: list[SliceSpec], duration: int
+) -> tuple[dict[str, float], float]:
+    """Returns throughput per slice and what the best-effort flood got, same window."""
+    servers = []
     for i, s in enumerate(slices):
         port = str(SLICE_BASE_PORT + i)
         servers.append(hosts[str(s.dst_ip)].popen(["iperf3", "-s", "-1", "-p", port]))
-    time.sleep(1)
+    flood_server, flood = start_flood(hosts, duration)
 
-    # Flood and slices start together and run equally long, so every number
-    # in the report comes from the same contended window
-    flood = ["iperf3", "-c", dst.IP(), "-p", str(COMPETITOR_PORT), "-u", "-b", f"{2 * LINK_MBPS}M"]
-    competitor = src.popen([*flood, "-t", str(duration), "-J"])
-
-    clients = []
+    clients = {}
     for i, s in enumerate(slices):
         port = str(SLICE_BASE_PORT + i)
         cmd = ["iperf3", "-c", str(s.dst_ip), "-p", port, "-t", str(duration), "-J"]
-        clients.append(hosts[str(s.src_ip)].popen(cmd))
-    results = [
-        Result(s, received_mbps(c.communicate()[0])) for s, c in zip(slices, clients, strict=True)
-    ]
-    flood_mbps = received_mbps(competitor.communicate()[0])
+        clients[s.name] = hosts[str(s.src_ip)].popen(cmd)
+    mbps = {name: received_mbps(c.communicate()[0]) for name, c in clients.items()}
+    flood_mbps = received_mbps(flood.communicate()[0])
 
-    for p in servers:
+    for p in [flood_server, *servers]:
         p.kill()
+    return mbps, flood_mbps
+
+
+def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], float]:
+    """Returns slice results and the throughput the best-effort flood got."""
+    hosts = {h.IP(): h for h in net.hosts}
+    latency = measure_latency(hosts, slices, duration)
+    mbps, flood_mbps = measure_bandwidth(hosts, slices, duration)
+    results = [Result(s, mbps[s.name], latency.get(s.name)) for s in slices]
     return results, flood_mbps
 
 
@@ -159,18 +218,25 @@ def run(slices_file: Path, slices: list[SliceSpec], duration: int) -> tuple[list
         controller.terminate()
 
 
+def _verdict(ok: bool) -> str:
+    return "[green]PASS[/]" if ok else "[red]FAIL[/]"
+
+
 def print_results(results: list[Result], flood_mbps: float) -> None:
     table = Table(title=f"Slice verification (link {LINK_MBPS} Mbit/s, best-effort flood)")
-    for col in ("slice", "path", "target", "measured", "result"):
+    for col in ("slice", "path", "bandwidth", "latency p95", "result"):
         table.add_column(col)
     for r in results:
-        verdict = "[green]PASS[/]" if r.passed else "[red]FAIL[/]"
+        bandwidth = f"{r.measured_mbps:.2f} Mbit/s (>= {r.spec.min_bandwidth_mbps:g})"
+        latency = "-"
+        if r.spec.max_latency_ms is not None:
+            latency = f"{r.latency_ms:.1f} ms (<= {r.spec.max_latency_ms:g})"
         table.add_row(
             r.spec.name,
             f"{r.spec.src_ip} -> {r.spec.dst_ip}",
-            f">= {r.spec.min_bandwidth_mbps:g} Mbit/s",
-            f"{r.measured_mbps:.2f} Mbit/s",
-            verdict,
+            f"{bandwidth} {_verdict(r.bandwidth_ok)}",
+            f"{latency} {_verdict(r.latency_ok)}" if latency != "-" else latency,
+            _verdict(r.passed),
         )
     console.print(table)
     console.print(f"best-effort flood (h3 -> h4) got {flood_mbps:.2f} Mbit/s")

@@ -1,7 +1,8 @@
 import json
+import math
 
 from slicing.spec import SliceSpec
-from slicing.verify import Result, qos_command, received_mbps
+from slicing.verify import Result, ping_p95_ms, qos_command, received_mbps
 
 
 def make_slice(**overrides):
@@ -41,3 +42,27 @@ def test_result_passes_only_at_or_above_target():
     assert Result(spec, 7.0).passed
     assert Result(spec, 9.4).passed
     assert not Result(spec, 6.99).passed
+
+
+PING = """PING 10.0.0.2 (10.0.0.2) 56(84) bytes of data.
+64 bytes from 10.0.0.2: icmp_seq=1 ttl=64 time=0.412 ms
+64 bytes from 10.0.0.2: icmp_seq=2 ttl=64 time=3.10 ms
+64 bytes from 10.0.0.2: icmp_seq=3 ttl=64 time=1.05 ms
+"""
+
+
+def test_ping_p95_takes_the_slow_tail():
+    assert ping_p95_ms(PING, sent=3) == 3.10
+
+
+def test_ping_p95_counts_lost_replies_as_infinite():
+    assert ping_p95_ms(PING, sent=20) == math.inf  # 17 of 20 lost
+    assert ping_p95_ms("", sent=5) == math.inf
+
+
+def test_result_latency_target():
+    spec = make_slice(min_bandwidth_mbps=1, max_latency_ms=10)
+    assert Result(spec, 5.0, latency_ms=2.5).passed
+    assert not Result(spec, 5.0, latency_ms=12.0).passed
+    assert not Result(spec, 0.5, latency_ms=2.5).passed  # bandwidth still checked
+    assert Result(make_slice(), 9.0).passed  # no latency target, nothing to check
