@@ -18,28 +18,36 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from slicing import llm
+from slicing.config import LINK_MBPS
 from slicing.spec import SliceFile, SliceSpec
 
 # Hosts a slice can use. h3/h4 are reserved for best-effort background traffic.
-SLICE_HOSTS = {"h1": "10.0.0.1", "h2": "10.0.0.2"}
-LINK_MBPS = 10
+SLICE_HOSTS = {h: f"10.0.0.{h[1:]}" for h in ("h1", "h2", "h5", "h6", "h7", "h8")}
+HOST_OF_IP = {ip: h for h, ip in SLICE_HOSTS.items()}
 
 SYSTEM_PROMPT = f"""You configure network slices on an SDN transport network.
 Turn the user's request into exactly one tool call.
 
-Network: one shared bottleneck link of {LINK_MBPS} Mbit/s.
-Hosts available for slices: {", ".join(SLICE_HOSTS)}. h3 and h4 carry background traffic only.
+Network: one shared bottleneck link of {LINK_MBPS:g} Mbit/s.
+Hosts available for slices: {", ".join(SLICE_HOSTS)}. Natural pairs are h1->h2, h5->h6
+and h7->h8. h3 and h4 carry background traffic only.
+Several slices can share the link. Each host pair carries at most one slice: if the user
+does not name hosts, pick a pair that no deployed slice uses. If the user names a pair
+that is already taken, refuse.
 
 Slice types, for choosing sensible values when the request is vague:
-- URLLC (remote surgery, industrial control): strict latency, small bandwidth (~1 Mbit/s).
-- eMBB (video streaming): large guaranteed bandwidth, no strict latency.
-- mMTC (IoT sensors): very small bandwidth, no strict latency.
+- URLLC (remote surgery, industrial control): strict latency, small bandwidth (~5 Mbit/s).
+- eMBB (video streaming): large guaranteed bandwidth (~25 Mbit/s for 4K), no strict latency.
+- mMTC (IoT sensors): small aggregate bandwidth (~1 Mbit/s), no strict latency.
 
 Rules:
 - Use create_slice when the request can be met on this network.
 - Use refuse when it cannot: unknown hosts, bandwidth above the link capacity,
   contradictory targets, or not a slicing request. Explain why in one sentence.
 - Never invent targets the user stated differently. Convert units (Gbps, kbps, s) yourself.
+- If a stated target is unusual for the slice type (for example tens of Mbit/s for IoT
+  sensors, which normally send little data to save energy), still implement it as asked,
+  but warn about it in the explanation and say what would be typical.
 - In explanation, tell the user plainly what you configured, which values you assumed
   because the request did not state them, and anything in the request you did not
   implement. Do not claim the slice is verified: it is measured after you answer.
@@ -134,12 +142,27 @@ def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusa
         return Refusal(f"model produced an invalid spec: {err['msg']} (got {err['input']!r})")
 
 
-def parse_intent(intent: str) -> tuple[SliceSpec | Refusal, str]:
+def describe_deployed(deployed: list[SliceSpec]) -> str:
+    if not deployed:
+        return "No slices are deployed yet."
+    lines = ["Slices already deployed (their host pairs are taken):"]
+    for s in deployed:
+        cap = f", max {s.max_bandwidth_mbps:g}" if s.max_bandwidth_mbps else ""
+        lines.append(
+            f"- {s.name}: {HOST_OF_IP.get(str(s.src_ip))} -> {HOST_OF_IP.get(str(s.dst_ip))},"
+            f" min {s.min_bandwidth_mbps:g} Mbit/s{cap}"
+        )
+    return "\n".join(lines)
+
+
+def parse_intent(
+    intent: str, deployed: list[SliceSpec] = (), queue_id: int = 1
+) -> tuple[SliceSpec | Refusal, str]:
     """Returns the spec (or refusal) and the model's own explanation of what it did."""
     response = llm.client().chat.completions.create(
         model=llm.model(),
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + "\n" + describe_deployed(deployed)},
             {"role": "user", "content": intent},
         ],
         tools=TOOLS,
@@ -151,7 +174,7 @@ def parse_intent(intent: str) -> tuple[SliceSpec | Refusal, str]:
         return Refusal("model did not call a tool"), ""
     call = calls[0].function
     args = json.loads(call.arguments)
-    return to_spec(call.name, args), args.get("explanation", "")
+    return to_spec(call.name, args, queue_id), args.get("explanation", "")
 
 
 def main(argv: list[str] | None = None) -> int:

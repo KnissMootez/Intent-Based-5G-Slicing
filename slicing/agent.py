@@ -1,47 +1,61 @@
-"""The agent: intent -> spec -> configure -> verify -> repair.
+"""The agent: intent -> spec -> configure -> verify -> repair -> deploy.
 
 The LLM extracts the targets once (slicing.intent); from then on they are
-frozen. After a failed verification the LLM sees the measurements and may only
-tune the queue rates, or give up. Code validates every proposal, and every
-attempt is appended to runs/agent-log.jsonl.
+frozen. The new slice is always verified together with every slice already
+deployed, so a change that breaks existing traffic is never deployed. After a
+failed verification the LLM sees the measurements and may only tune the new
+slice's queue rates, or give up. Deployed slices are frozen. Code validates
+every proposal, and every attempt is appended to runs/agent-log.jsonl.
 
     make agent INTENT="remote surgery from h1 to h2, under 10 ms"
+    make deployed          # list deployed slices
+    make reset-slices      # start from an empty network
 """
 
 import argparse
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from rich.console import Console
 
 from slicing import llm, verify
-from slicing.config import WIRE_OVERHEAD, default_queue
+from slicing.config import LINK_MBPS, WIRE_OVERHEAD, default_queue, guaranteed_total
 from slicing.intent import Refusal, parse_intent
 from slicing.spec import QueueConfig, SliceFile, SliceSpec
 
 ROOT = Path(__file__).resolve().parents[1]
-SLICE_FILE = ROOT / "slices" / "agent.json"
+DEPLOYED_FILE = ROOT / "slices" / "deployed.json"  # what is live on the network
+CANDIDATE_FILE = ROOT / "slices" / "agent.json"  # deployed slices + the one being tried
 LOG_FILE = ROOT / "runs" / "agent-log.jsonl"
+LIVE_API = "http://127.0.0.1:8080/slices"  # controller of the live network (make live)
 MAX_ATTEMPTS = 3
-LINK_MBPS = verify.LINK_MBPS
 
 console = Console()
 
-REPAIR_PROMPT = f"""You tune the OVS HTB queue of a network slice that failed verification.
+REPAIR_PROMPT = f"""You tune the OVS HTB queue of a new network slice that failed verification.
 
-The slice's targets are fixed. You must never change them, only the queue rates.
+The new slice's targets are fixed. You must never change them, only its queue rates.
+Other slices may already be deployed. They are frozen: you cannot change them, and the
+new slice must not break them. Every attempt measures all slices together.
+
 Queue rates are wire rates in Mbit/s, headers included. The first attempt used the
 targets times {WIRE_OVERHEAD:.4f} (TCP/IP/Ethernet header overhead).
 - min_mbps is the guaranteed rate. Raise it when measured bandwidth is below the minimum target.
 - max_mbps is the ceiling. Lower it when measured bandwidth is above the maximum target;
   raise it when the ceiling keeps the slice below its minimum target.
-- Neither may exceed the link ({LINK_MBPS} Mbit/s), and min_mbps <= max_mbps.
+- Neither may exceed the link ({LINK_MBPS:g} Mbit/s), and min_mbps <= max_mbps. The guaranteed
+  rates of all slices together must fit in the link.
+- If an existing slice fails, the new slice is taking its capacity: lower the new slice's
+  max_mbps so the existing slices get theirs back, as long as the new slice can still
+  meet its own targets. If it cannot, give up.
 - Latency comes from queueing, not from rates: a slice alone in its queue is usually fast.
 - Use the history of earlier attempts: estimate how measured data rate scales with the
   queue rate, and size the next step from that instead of guessing.
@@ -54,8 +68,9 @@ targets times {WIRE_OVERHEAD:.4f} (TCP/IP/Ethernet header overhead).
   traffic source is limited.
 
 Call adjust_queue with the new rates and a one-sentence reason. Call give_up only when
-no queue setting can meet the targets on this link, for example when the queue already
-runs at the link rate and still delivers too little, and explain why in one sentence.
+no queue setting can meet the targets without breaking deployed slices, for example when
+the queue already runs at the link rate and still delivers too little, and explain why
+in one sentence.
 """
 
 REPAIR_TOOLS = [
@@ -63,7 +78,7 @@ REPAIR_TOOLS = [
         "type": "function",
         "function": {
             "name": "adjust_queue",
-            "description": "Try new queue rates for the slice.",
+            "description": "Try new queue rates for the new slice.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -79,7 +94,7 @@ REPAIR_TOOLS = [
         "type": "function",
         "function": {
             "name": "give_up",
-            "description": "Stop: the targets cannot be met on this network.",
+            "description": "Stop: the targets cannot be met without breaking deployed slices.",
             "parameters": {
                 "type": "object",
                 "properties": {"reason": {"type": "string"}},
@@ -101,6 +116,46 @@ class GiveUp:
     reason: str
 
 
+# ---------------------------------------------------------------- deployed state
+
+
+def load_deployed() -> SliceFile:
+    if not DEPLOYED_FILE.exists():
+        return SliceFile(slices=[])
+    return SliceFile.model_validate_json(DEPLOYED_FILE.read_text())
+
+
+def deployed_queues(deployed: SliceFile) -> dict[str, QueueConfig]:
+    """Queue of every deployed slice (defaults for any that were never tuned)."""
+    return {
+        s.name: deployed.queues.get(s.name) or default_queue(s, LINK_MBPS) for s in deployed.slices
+    }
+
+
+def next_queue_id(deployed: SliceFile) -> int:
+    return max((s.queue_id for s in deployed.slices), default=0) + 1
+
+
+def unique_name(spec: SliceSpec, deployed: SliceFile) -> SliceSpec:
+    taken = {s.name for s in deployed.slices}
+    if spec.name not in taken:
+        return spec
+    return spec.model_copy(update={"name": f"{spec.name}-{spec.queue_id}"})
+
+
+def capacity_problem(queues: dict[str, QueueConfig], link_mbps: float = LINK_MBPS) -> str | None:
+    total = guaranteed_total(list(queues.values()))
+    if total > link_mbps:
+        return (
+            f"guaranteed rates would total {total:.2f} Mbit/s on the wire, more than the"
+            f" {link_mbps} Mbit/s link"
+        )
+    return None
+
+
+# -------------------------------------------------------------------- repair
+
+
 def to_decision(tool_name: str, args: dict, link_mbps: float = LINK_MBPS) -> Adjust | GiveUp:
     """Turn the LLM's repair tool call into a bounded queue config, or a stop."""
     if tool_name == "give_up":
@@ -116,30 +171,47 @@ def to_decision(tool_name: str, args: dict, link_mbps: float = LINK_MBPS) -> Adj
     return Adjust(queue, args.get("reason", ""))
 
 
-def attempt_record(attempt: int, queue: QueueConfig, result: verify.Result) -> dict:
+def attempt_record(
+    attempt: int, queue: QueueConfig, new: verify.Result, existing: list[verify.Result]
+) -> dict:
     return {
         "attempt": attempt,
         "queue": queue.model_dump(),
-        "measured_mbps": round(result.measured_mbps, 3),
-        "latency_p95_ms": result.latency_ms,
-        "bandwidth_ok": result.bandwidth_ok,
-        "latency_ok": result.latency_ok,
+        "measured_mbps": round(new.measured_mbps, 3),
+        "latency_p95_ms": new.latency_ms,
+        "bandwidth_ok": new.bandwidth_ok,
+        "latency_ok": new.latency_ok,
+        "existing_slices": [
+            {"name": r.spec.name, "measured_mbps": round(r.measured_mbps, 3), "ok": r.passed}
+            for r in existing
+        ],
     }
 
 
-def repair_message(spec: SliceSpec, history: list[dict]) -> str:
+def repair_message(spec: SliceSpec, deployed: list[SliceSpec], history: list[dict]) -> str:
     targets = spec.model_dump(
         include={"min_bandwidth_mbps", "max_bandwidth_mbps", "max_latency_ms"}
     )
-    return json.dumps({"targets": targets, "link_mbps": LINK_MBPS, "attempts": history}, indent=2)
+    frozen = [
+        s.model_dump(include={"name", "min_bandwidth_mbps", "max_bandwidth_mbps"}) for s in deployed
+    ]
+    return json.dumps(
+        {
+            "new_slice_targets": targets,
+            "deployed_slices": frozen,
+            "link_mbps": LINK_MBPS,
+            "attempts": history,
+        },
+        indent=2,
+    )
 
 
-def ask_for_repair(spec: SliceSpec, history: list[dict]) -> Adjust | GiveUp:
+def ask_for_repair(spec: SliceSpec, deployed: list[SliceSpec], history: list[dict]):
     response = llm.client().chat.completions.create(
         model=llm.model(),
         messages=[
             {"role": "system", "content": REPAIR_PROMPT},
-            {"role": "user", "content": repair_message(spec, history)},
+            {"role": "user", "content": repair_message(spec, deployed, history)},
         ],
         tools=REPAIR_TOOLS,
         tool_choice="required",
@@ -158,38 +230,70 @@ def log(event: dict) -> None:
         f.write(json.dumps(event, default=str) + "\n")
 
 
+# ---------------------------------------------------------------------- loop
+
+
+def refuse(intent: str, reason: str) -> bool:
+    console.print(f"[yellow]REFUSED:[/] {reason}")
+    log({"intent": intent, "outcome": "refused", "reason": reason})
+    return False
+
+
 def run_agent(intent: str, duration: int) -> bool:
-    spec, explanation = parse_intent(intent)
+    deployed = load_deployed()
+    spec, explanation = parse_intent(intent, deployed.slices, next_queue_id(deployed))
     if isinstance(spec, Refusal):
-        console.print(f"[yellow]REFUSED:[/] {spec.reason}")
-        log({"intent": intent, "outcome": "refused", "reason": spec.reason})
-        return False
+        return refuse(intent, spec.reason)
+    spec = unique_name(spec, deployed)
+    frozen = deployed_queues(deployed)
+    queue = default_queue(spec, LINK_MBPS)
+
+    # Checked in code before measuring: no queue setting can make this work
+    if problem := capacity_problem({**frozen, spec.name: queue}):
+        return refuse(intent, f"{spec.name} does not fit: {problem}")
     console.print(f"[bold cyan]AI:[/] {explanation}\n")
 
-    queue = default_queue(spec, LINK_MBPS)
     history: list[dict] = []
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        queues = {**frozen, spec.name: queue}
+        try:
+            candidate = SliceFile(slices=[*deployed.slices, spec], queues=queues)
+        except ValidationError as e:
+            return refuse(intent, f"conflicts with a deployed slice: {e.errors()[0]['msg']}")
+        if problem := capacity_problem(queues):  # a repair proposal can overcommit too
+            return refuse(intent, f"repair proposal does not fit: {problem}")
+
         console.rule(
-            f"attempt {attempt}/{MAX_ATTEMPTS} · queue {queue.min_mbps:.3f}-{queue.max_mbps:.3f}"
-            " Mbit/s on the wire"
+            f"attempt {attempt}/{MAX_ATTEMPTS} · {spec.name}: queue"
+            f" {queue.min_mbps:.3f}-{queue.max_mbps:.3f} Mbit/s on the wire"
+            f" · {len(deployed.slices)} deployed slice(s) re-verified"
         )
-        SLICE_FILE.write_text(
-            SliceFile(slices=[spec], queues={spec.name: queue}).model_dump_json(indent=2) + "\n"
-        )
-        results, flood_mbps = verify.run(SLICE_FILE, [spec], duration, {spec.name: queue})
+        CANDIDATE_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
+        results, flood_mbps = verify.run(CANDIDATE_FILE, candidate.slices, duration, queues)
         verify.print_results(results, flood_mbps)
-        history.append(attempt_record(attempt, queue, results[0]))
+
+        new = next(r for r in results if r.spec.name == spec.name)
+        existing = [r for r in results if r.spec.name != spec.name]
+        history.append(attempt_record(attempt, queue, new, existing))
         base = {"intent": intent, "spec": spec.model_dump(), **history[-1]}
 
-        if results[0].passed:
-            console.print(f"[bold green]DEPLOYABLE[/] after {attempt} attempt(s): {SLICE_FILE}")
-            log({**base, "outcome": "passed"})
+        if all(r.passed for r in results):
+            DEPLOYED_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
+            still_ok = f"; {len(existing)} existing slice(s) still meet their targets"
+            console.print(
+                f"[bold green]DEPLOYED[/] {spec.name} after {attempt} attempt(s)"
+                + (still_ok if existing else "")
+            )
+            log({**base, "outcome": "deployed"})
+            confirm_live(spec.name)
             return True
+        if broken := [r.spec.name for r in existing if not r.passed]:
+            console.print(f"[red]would break deployed slice(s):[/] {', '.join(broken)}")
         if attempt == MAX_ATTEMPTS:
             log({**base, "outcome": "out_of_attempts"})
             break
 
-        decision = ask_for_repair(spec, history)
+        decision = ask_for_repair(spec, deployed.slices, history)
         if isinstance(decision, GiveUp):
             console.print(f"[yellow]AI gave up:[/] {decision.reason}")
             log({**base, "outcome": "gave_up", "reason": decision.reason})
@@ -202,12 +306,73 @@ def run_agent(intent: str, duration: int) -> bool:
     return False
 
 
+def print_deployed() -> None:
+    deployed = load_deployed()
+    if not deployed.slices:
+        console.print("no slices deployed")
+        return
+    queues = deployed_queues(deployed)
+    for s in deployed.slices:
+        q = queues[s.name]
+        cap = f"-{s.max_bandwidth_mbps:g}" if s.max_bandwidth_mbps else "+"
+        lat = f", <= {s.max_latency_ms:g} ms" if s.max_latency_ms else ""
+        console.print(
+            f"{s.name}: {s.src_ip} -> {s.dst_ip}, {s.min_bandwidth_mbps:g}{cap} Mbit/s{lat}"
+            f" (queue {s.queue_id}: {q.min_mbps:.3f}-{q.max_mbps:.3f} on the wire)"
+        )
+
+
+def confirm_live(name: str, timeout: float = 15) -> None:
+    """Wait for the live network (make live) to report the slice as active."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            active = httpx.get(LIVE_API, timeout=2).json()
+        except httpx.HTTPError:
+            console.print("live network not running: `make live` will apply it on start")
+            return
+        if any(s["name"] == name for s in active):
+            console.print(f"[bold green]LIVE[/] {name} is active on the live network")
+            return
+        time.sleep(1)
+    console.print(f"[yellow]live network has not picked up {name} yet[/]")
+
+
+def remove_slice(name: str) -> bool:
+    deployed = load_deployed()
+    if name not in {s.name for s in deployed.slices}:
+        console.print(f"no deployed slice named {name}")
+        return False
+    remaining = SliceFile(
+        slices=[s for s in deployed.slices if s.name != name],
+        queues={n: q for n, q in deployed.queues.items() if n != name},
+    )
+    DEPLOYED_FILE.write_text(remaining.model_dump_json(indent=2) + "\n")
+    log({"outcome": "removed", "slice": name})
+    console.print(f"removed {name}; the live network drops it within seconds")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Intent -> verified slice, with self-repair")
-    parser.add_argument("intent")
+    parser.add_argument("intent", nargs="?")
     parser.add_argument("--duration", type=int, default=10, help="seconds per measurement")
+    parser.add_argument("--list", action="store_true", help="show deployed slices")
+    parser.add_argument("--remove", metavar="NAME", help="remove one deployed slice")
+    parser.add_argument("--reset", action="store_true", help="remove all deployed slices")
     args = parser.parse_args(argv)
 
+    if args.list:
+        print_deployed()
+        return 0
+    if args.remove:
+        return 0 if remove_slice(args.remove) else 1
+    if args.reset:
+        DEPLOYED_FILE.unlink(missing_ok=True)
+        console.print("all slices removed")
+        return 0
+    if not args.intent:
+        parser.error("give an intent, or --list / --remove / --reset")
     if os.geteuid() != 0:
         sys.exit("needs root (Mininet): use `make agent INTENT=...`")
     load_dotenv(ROOT / ".env")

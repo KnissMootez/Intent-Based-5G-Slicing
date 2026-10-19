@@ -1,6 +1,8 @@
 """Verify slice specs by measurement.
 
-Builds the dumbbell network, starts the slicing controller with the slices,
+Builds a throwaway test copy of the dumbbell network (nodes ts1, th1, ...,
+controller on ports 6654/8081, so the live network is never touched), starts the
+slicing controller with the slices,
 configures the OVS queues, then measures every slice while a best-effort UDP
 flood (h3 -> h4) saturates the bottleneck, in two phases:
   1. latency: ping each slice (p95 RTT, a lost ping counts as infinitely late)
@@ -26,17 +28,20 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from slicing.config import default_queue
+from slicing.config import LINK_MBPS, default_queue, traffic_command
 from slicing.spec import QueueConfig, SliceSpec, load_slice_file
 
 ROOT = Path(__file__).resolve().parents[1]
 
-LINK_MBPS = 10
-BOTTLENECK_PORT = "s1-eth3"
-OF_PORT = 6654  # leaves 6653 free for a manually started controller
+# The verifier builds a throwaway test copy of the network: its own node names
+# and controller ports, so it never touches the live network (6653 / 8080)
+TWIN_PREFIX = "t"
+OF_PORT = 6654
+WSAPI_PORT = 8081
 COMPETITOR = ("10.0.0.3", "10.0.0.4")  # best-effort flood, never part of a slice
 COMPETITOR_PORT = 5300
 SLICE_BASE_PORT = 5201
+LOAD_BASE_PORT = 5401  # operating traffic during the latency phase
 PING_INTERVAL_S = 0.2
 CAP_TOLERANCE = 1.05  # measurement noise allowed above a bandwidth cap
 RYU_LOG = Path("/tmp/verify-ryu.log")
@@ -116,29 +121,52 @@ def ping_p95_ms(ping_output: str, sent: int) -> float:
 # ------------------------------------------------------------- network parts
 
 
-def wait_for_port(port: int, timeout: float = 10) -> None:
+def wait_for_port(port: int, log: Path, timeout: float = 10) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         with socket.socket() as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 return
         time.sleep(0.2)
-    raise RuntimeError(f"controller did not open port {port}, see {RYU_LOG}")
+    raise RuntimeError(f"controller did not open port {port}, see {log}")
 
 
-def start_controller(slices_file: Path) -> subprocess.Popen:
+def start_controller(
+    slices_file: Path | None,
+    of_port: int = OF_PORT,
+    wsapi_port: int = WSAPI_PORT,
+    log: Path = RYU_LOG,
+) -> subprocess.Popen:
     ryu = Path(os.environ["RYU_VENV"]) / "bin" / "ryu-manager"
-    env = {**os.environ, "SLICES_FILE": str(slices_file.resolve())}
-    log = RYU_LOG.open("w")
+    env = dict(os.environ)
+    env.pop("SLICES_FILE", None)
+    if slices_file:
+        env["SLICES_FILE"] = str(slices_file.resolve())
     proc = subprocess.Popen(
-        [str(ryu), "--ofp-tcp-listen-port", str(OF_PORT), "controller/slicing_controller.py"],
+        [str(ryu), "--ofp-tcp-listen-port", str(of_port), "--wsapi-port", str(wsapi_port)]
+        + ["controller/slicing_controller.py"],
         cwd=ROOT,
         env=env,
-        stdout=log,
+        stdout=log.open("w"),
         stderr=subprocess.STDOUT,
     )
-    wait_for_port(OF_PORT)
+    wait_for_port(of_port, log)
     return proc
+
+
+def clean_network(prefix: str, of_port: int) -> None:
+    """Remove leftovers of one network (by name prefix) from a crashed run.
+
+    Unlike `mn -c`, this leaves every other network on the machine alone, so the
+    test copy can be cleaned while the live network keeps running.
+    """
+    for bridge in (f"{prefix}s1", f"{prefix}s2"):
+        subprocess.run(["ovs-vsctl", "--if-exists", "del-br", bridge], check=False)
+    subprocess.run(["pkill", "-f", f"ofp-tcp-listen-port {of_port}"], check=False)
+    links = subprocess.run(["ip", "-o", "link"], capture_output=True, text=True).stdout
+    for name in re.findall(rf"^\d+: ({prefix}[sh]\d+-eth\d+)[@:]", links, re.M):
+        # deleting one end of a link removes its peer too, so later deletes may miss
+        subprocess.run(["ip", "link", "delete", name], check=False, stderr=subprocess.DEVNULL)
 
 
 def start_flood(hosts: dict, duration: int):
@@ -146,7 +174,7 @@ def start_flood(hosts: dict, duration: int):
     src, dst = (hosts[ip] for ip in COMPETITOR)
     server = dst.popen(["iperf3", "-s", "-1", "-p", str(COMPETITOR_PORT)])
     time.sleep(0.5)
-    rate = f"{2 * LINK_MBPS}M"
+    rate = f"{2 * LINK_MBPS:g}M"
     client = src.popen(
         ["iperf3", "-c", dst.IP(), "-p", str(COMPETITOR_PORT), "-u", "-b", rate]
         + ["-t", str(duration), "-J"]
@@ -159,6 +187,15 @@ def measure_latency(hosts: dict, slices: list[SliceSpec], duration: int) -> dict
     if not targets:
         return {}
     server, flood = start_flood(hosts, duration + 1)
+    # Each slice carries its operating traffic while it is pinged: the same load
+    # it carries on the live network (slicing.config traffic model)
+    load = []
+    for i, s in enumerate(targets):
+        port = LOAD_BASE_PORT + i
+        load.append(hosts[str(s.dst_ip)].popen(["iperf3", "-s", "-1", "-p", str(port)]))
+        time.sleep(0.2)
+        cmd = traffic_command(s, str(s.dst_ip), port) + ["-t", str(duration + 1)]
+        load.append(hosts[str(s.src_ip)].popen(cmd))
     time.sleep(1)  # let the flood fill the best-effort queue first
     count = int(duration / PING_INTERVAL_S)
     pings = {
@@ -169,7 +206,8 @@ def measure_latency(hosts: dict, slices: list[SliceSpec], duration: int) -> dict
     }
     latency = {name: ping_p95_ms(p.communicate()[0].decode(), count) for name, p in pings.items()}
     flood.communicate()
-    server.kill()
+    for p in [server, *load]:
+        p.kill()
     return latency
 
 
@@ -211,23 +249,22 @@ def run(
     duration: int,
     queues: dict[str, QueueConfig] | None = None,
 ) -> tuple[list[Result], float]:
-    from mininet.clean import cleanup
     from mininet.log import setLogLevel
     from mininet.net import Mininet
     from mininet.node import RemoteController
 
-    from network.topologies import Dumbbell
+    from network.topologies import Dumbbell, bottleneck_port
 
     setLogLevel("warning")
-    cleanup()  # leftovers from a crashed run (note: also kills other ryu-managers)
+    clean_network(TWIN_PREFIX, OF_PORT)
 
     controller = start_controller(slices_file)
-    net = Mininet(topo=Dumbbell(), controller=None)
+    net = Mininet(topo=Dumbbell(prefix=TWIN_PREFIX), controller=None)
     net.addController("c0", controller=RemoteController, ip="127.0.0.1", port=OF_PORT)
     try:
         net.start()
         net.waitConnected(timeout=10)
-        qos = qos_command(BOTTLENECK_PORT, slices, queues)
+        qos = qos_command(bottleneck_port(TWIN_PREFIX), slices, queues)
         subprocess.run(qos, check=True, stdout=subprocess.DEVNULL)
         if net.pingAll(timeout=1) > 0:
             raise RuntimeError("hosts cannot reach each other, see " + str(RYU_LOG))
@@ -243,7 +280,7 @@ def _verdict(ok: bool) -> str:
 
 
 def print_results(results: list[Result], flood_mbps: float) -> None:
-    table = Table(title=f"Slice verification (link {LINK_MBPS} Mbit/s, best-effort flood)")
+    table = Table(title=f"Slice verification (link {LINK_MBPS:g} Mbit/s, best-effort flood)")
     for col in ("slice", "path", "bandwidth", "latency p95", "result"):
         table.add_column(col)
     for r in results:

@@ -58,6 +58,9 @@ class SliceFile(BaseModel):
             values = [getattr(s, field) for s in self.slices]
             if len(values) != len(set(values)):
                 raise ValueError(f"duplicate slice {field}")
+        pairs = [(s.src_ip, s.dst_ip) for s in self.slices]
+        if len(pairs) != len(set(pairs)):
+            raise ValueError("two slices on the same host pair cannot be told apart")
         unknown = set(self.queues) - {s.name for s in self.slices}
         if unknown:
             raise ValueError(f"queue config for unknown slice: {sorted(unknown)}")

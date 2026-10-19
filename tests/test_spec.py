@@ -19,7 +19,7 @@ VALID = {
 def test_stage1_slice_file_is_valid():
     slices = load_slices(ROOT / "slices" / "stage1.json")
     assert [s.name for s in slices] == ["embb-demo"]
-    assert slices[0].min_bandwidth_mbps == 7
+    assert slices[0].min_bandwidth_mbps == 70
 
 
 @pytest.mark.parametrize(

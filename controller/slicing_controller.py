@@ -7,6 +7,12 @@ Pipeline:
     table 0 (classify): slice traffic -> set_queue, then goto table 1
     table 1 (forward):  L2 learning picks the output port
 
+Slices come from SLICES_FILE at startup, and can be changed at runtime
+through a REST API (default port 8080, `--wsapi-port` to change):
+    GET    /slices          list active slices
+    POST   /slices          add or replace one: {"name", "src_ip", "dst_ip", "queue_id"}
+    DELETE /slices/<name>   remove one
+
 Runs in the Ryu env (Python 3.9):
     ryu-manager controller/slicing_controller.py
     SLICES_FILE=slices/stage1.json ryu-manager controller/slicing_controller.py
@@ -15,11 +21,13 @@ Runs in the Ryu env (Python 3.9):
 import json
 import os
 
+from ryu.app.wsgi import ControllerBase, WSGIApplication, route
 from ryu.base import app_manager
 from ryu.controller import ofp_event
 from ryu.controller.handler import CONFIG_DISPATCHER, DEAD_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
 from ryu.lib.packet import ether_types, ethernet, packet
 from ryu.ofproto import ofproto_v1_3
+from webob import Response
 
 TABLE_CLASSIFY = 0
 TABLE_FORWARD = 1
@@ -34,6 +42,9 @@ L2_IDLE_TIMEOUT = 30
 L2_HARD_TIMEOUT = 60
 
 
+SLICE_FIELDS = ("name", "src_ip", "dst_ip", "queue_id")
+
+
 def load_slices(path):
     if not path:
         return []
@@ -43,13 +54,40 @@ def load_slices(path):
 
 class SlicingController(app_manager.RyuApp):
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+    _CONTEXTS = {"wsgi": WSGIApplication}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.datapaths = {}  # dpid -> datapath
         self.mac_to_port = {}  # dpid -> {mac: port}
-        self.slices = load_slices(os.environ.get("SLICES_FILE"))
-        self.logger.info("slices loaded: %s", [s["name"] for s in self.slices] or "none")
+        self.slices = {s["name"]: s for s in load_slices(os.environ.get("SLICES_FILE"))}
+        self.logger.info("slices loaded: %s", list(self.slices) or "none")
+        kwargs["wsgi"].register(SliceAPI, {"app": self})
+
+    # ----------------------------------------------------------------- slices
+
+    def add_slice(self, slice_):
+        if slice_["name"] in self.slices:
+            self.remove_slice(slice_["name"])
+        self.slices[slice_["name"]] = slice_
+        for datapath in self.datapaths.values():
+            self.install_slice(datapath, slice_)
+
+    def remove_slice(self, name):
+        slice_ = self.slices.pop(name)
+        for datapath in self.datapaths.values():
+            ofproto = datapath.ofproto
+            mod = datapath.ofproto_parser.OFPFlowMod(
+                datapath=datapath,
+                table_id=TABLE_CLASSIFY,
+                priority=PRIO_SLICE,
+                command=ofproto.OFPFC_DELETE_STRICT,
+                out_port=ofproto.OFPP_ANY,
+                out_group=ofproto.OFPG_ANY,
+                match=self.slice_match(datapath, slice_),
+            )
+            datapath.send_msg(mod)
+        self.logger.info("slice %s removed", name)
 
     # ------------------------------------------------------------------ flows
 
@@ -94,13 +132,17 @@ class SlicingController(app_manager.RyuApp):
         )
         datapath.send_msg(mod)
 
-    def install_slice(self, datapath, slice_):
-        parser = datapath.ofproto_parser
-        match = parser.OFPMatch(
+    @staticmethod
+    def slice_match(datapath, slice_):
+        return datapath.ofproto_parser.OFPMatch(
             eth_type=ether_types.ETH_TYPE_IP,
             ipv4_src=slice_["src_ip"],
             ipv4_dst=slice_["dst_ip"],
         )
+
+    def install_slice(self, datapath, slice_):
+        parser = datapath.ofproto_parser
+        match = self.slice_match(datapath, slice_)
         actions = [parser.OFPActionSetQueue(slice_["queue_id"])]
         self.add_flow(
             datapath, PRIO_SLICE, match, actions, table_id=TABLE_CLASSIFY, goto_table=TABLE_FORWARD
@@ -151,7 +193,7 @@ class SlicingController(app_manager.RyuApp):
         to_controller = [parser.OFPActionOutput(ofproto.OFPP_CONTROLLER, ofproto.OFPCML_NO_BUFFER)]
         self.add_flow(datapath, PRIO_MISS, parser.OFPMatch(), to_controller)
 
-        for slice_ in self.slices:
+        for slice_ in self.slices.values():
             self.install_slice(datapath, slice_)
 
     # ------------------------------------------------------------ L2 learning
@@ -197,3 +239,38 @@ class SlicingController(app_manager.RyuApp):
             data=data,
         )
         datapath.send_msg(out)
+
+
+def json_response(body, status=200):
+    return Response(
+        status=status, content_type="application/json", charset="utf-8", text=json.dumps(body)
+    )
+
+
+class SliceAPI(ControllerBase):
+    """REST API: change slices while the network runs."""
+
+    def __init__(self, req, link, data, **config):
+        super().__init__(req, link, data, **config)
+        self.app = data["app"]
+
+    @route("slices", "/slices", methods=["GET"])
+    def list_slices(self, req, **kwargs):
+        return json_response(list(self.app.slices.values()))
+
+    @route("slices", "/slices", methods=["POST"])
+    def add_slice(self, req, **kwargs):
+        try:
+            body = json.loads(req.body)
+            slice_ = {field: body[field] for field in SLICE_FIELDS}
+        except (ValueError, KeyError) as e:
+            return json_response({"error": f"bad slice: {e}"}, status=400)
+        self.app.add_slice(slice_)
+        return json_response(slice_, status=201)
+
+    @route("slices", "/slices/{name}", methods=["DELETE"])
+    def delete_slice(self, req, name, **kwargs):
+        if name not in self.app.slices:
+            return json_response({"error": f"no slice {name}"}, status=404)
+        self.app.remove_slice(name)
+        return json_response({"removed": name})
