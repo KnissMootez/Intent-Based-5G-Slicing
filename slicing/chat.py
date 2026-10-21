@@ -20,7 +20,7 @@ from rich.console import Console
 
 from slicing import agent, llm
 from slicing.config import LINK_MBPS
-from slicing.intent import HOST_OF_IP
+from slicing.intent import HOST_OF_IP, PAIRS
 from slicing.live import STATUS_FILE
 
 MAX_TOOL_ROUNDS = 6  # tool calls the model may chain before it has to answer
@@ -30,7 +30,7 @@ console = Console()
 
 SYSTEM_PROMPT = f"""You are the operator assistant of a 5G-style network slicing system.
 Slices are emulated on an SDN transport network: one {LINK_MBPS:g} Mbit/s bottleneck link,
-slice host pairs h1->h2, h5->h6 and h7->h8. You act only through tools.
+slice host pairs {PAIRS}. You act only through tools.
 
 - Creating a slice: call deploy_slice with a complete, self-contained request in plain
   language. Resolve references from the conversation ("it", "the video one") and include
@@ -142,6 +142,7 @@ def list_slices() -> dict:
                 "min_bandwidth_mbps": s.min_bandwidth_mbps,
                 "max_bandwidth_mbps": s.max_bandwidth_mbps,
                 "max_latency_ms": s.max_latency_ms,
+                "path": s.path,
             }
             for s in deployed.slices
         ]

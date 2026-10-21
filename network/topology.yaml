@@ -1,0 +1,44 @@
+# Transport network. The live network and the test copy are both built from
+# this file, and the controller computes every route from it, so the three can
+# never disagree.
+#
+#                 +-- s5 -------------------- (fast path) --+
+#   access side   |                                          |   core side
+#   h1 h3 h5 h7 h9 s1                                        s2 h2 h4 h6 h8 h10
+#                 |                                          |
+#                 +-- s3 ===== long haul ===== s4 -- (slow) -+
+#
+# Slices enter at s1 and leave at s2. Their queues live on s1's two uplinks,
+# so delays are only allowed on links that do not touch s1.
+
+ingress: s1  # where slice queues are applied (its uplink ports)
+switches: [s1, s2, s3, s4, s5]
+
+links:  # core links; delay_ms is one-way, applied in both directions
+  - {a: s1, a_port: 5, b: s5, b_port: 1}
+  - {a: s5, a_port: 2, b: s2, b_port: 5, delay_ms: 1}
+  - {a: s1, a_port: 6, b: s3, b_port: 1}
+  - {a: s3, a_port: 2, b: s4, b_port: 1, delay_ms: 7}
+  - {a: s4, a_port: 2, b: s2, b_port: 6}
+
+hosts:  # host: [switch, port]; IP is 10.0.0.<number>, MAC 00:00:00:00:00:<number>
+  h1: [s1, 1]
+  h3: [s1, 2]
+  h5: [s1, 3]
+  h7: [s1, 4]
+  h9: [s1, 7]
+  h2: [s2, 1]
+  h4: [s2, 2]
+  h6: [s2, 3]
+  h8: [s2, 4]
+  h10: [s2, 7]
+
+paths:  # switch lists from ingress to egress
+  fast: [s1, s5, s2]
+  slow: [s1, s3, s4, s2]
+default_path: fast  # traffic that is not in a slice
+
+slice_pairs: [[h1, h2], [h5, h6], [h7, h8]]  # host pairs that can carry slices
+background:  # best-effort traffic competing for each path during tests and live
+  - {src: h3, dst: h4, path: fast}
+  - {src: h9, dst: h10, path: slow}

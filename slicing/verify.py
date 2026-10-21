@@ -1,10 +1,10 @@
 """Verify slice specs by measurement.
 
-Builds a throwaway test copy of the dumbbell network (nodes ts1, th1, ...,
-controller on ports 6654/8081, so the live network is never touched), starts the
-slicing controller with the slices,
-configures the OVS queues, then measures every slice while a best-effort UDP
-flood (h3 -> h4) saturates the bottleneck, in two phases:
+Builds a throwaway test copy of the network in network/topology.yaml (nodes
+ts1, th1, ..., controller on ports 6654/8081, so the live network is never
+touched), starts the slicing controller with the slices, adds the link delays,
+configures the OVS queues on every path, then measures every slice while
+best-effort UDP floods saturate every path, in two phases:
   1. latency: ping each slice (p95 RTT, a lost ping counts as infinitely late)
   2. bandwidth: iperf3 on every slice at the same time
 Separate phases, so a slice's own bulk test does not delay its pings.
@@ -28,6 +28,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
+from slicing import topology as topo
 from slicing.config import LINK_MBPS, default_queue, traffic_command
 from slicing.spec import QueueConfig, SliceSpec, load_slice_file
 
@@ -38,8 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TWIN_PREFIX = "t"
 OF_PORT = 6654
 WSAPI_PORT = 8081
-COMPETITOR = ("10.0.0.3", "10.0.0.4")  # best-effort flood, never part of a slice
-COMPETITOR_PORT = 5300
+FLOOD_BASE_PORT = 5300  # one best-effort flood per path (topology "background")
 SLICE_BASE_PORT = 5201
 LOAD_BASE_PORT = 5401  # operating traffic during the latency phase
 PING_INTERVAL_S = 0.2
@@ -100,6 +100,31 @@ def qos_command(
     return cmd
 
 
+def slice_path(spec: SliceSpec, topology: topo.Topology) -> str:
+    return spec.path or topology.default_path
+
+
+def qos_commands(
+    topology: topo.Topology,
+    slices: list[SliceSpec],
+    queues: dict[str, QueueConfig] | None = None,
+    prefix: str = "",
+    link_mbps: float = LINK_MBPS,
+) -> list[list[str]]:
+    """One qos_command per path: each uplink carries the queues of its own slices."""
+    from network.topologies import uplink_intf
+
+    return [
+        qos_command(
+            uplink_intf(topology, path, prefix),
+            [s for s in slices if slice_path(s, topology) == path],
+            queues,
+            link_mbps,
+        )
+        for path in topology.paths
+    ]
+
+
 def received_mbps(iperf3_json: str) -> float:
     """Throughput that reached the receiver, from `iperf3 -J` (TCP or UDP)."""
     end = json.loads(iperf3_json)["end"]
@@ -139,6 +164,7 @@ def start_controller(
 ) -> subprocess.Popen:
     ryu = Path(os.environ["RYU_VENV"]) / "bin" / "ryu-manager"
     env = dict(os.environ)
+    env["TOPOLOGY_FILE"] = str(topo.write_controller_config())
     env.pop("SLICES_FILE", None)
     if slices_file:
         env["SLICES_FILE"] = str(slices_file.resolve())
@@ -160,8 +186,8 @@ def clean_network(prefix: str, of_port: int) -> None:
     Unlike `mn -c`, this leaves every other network on the machine alone, so the
     test copy can be cleaned while the live network keeps running.
     """
-    for bridge in (f"{prefix}s1", f"{prefix}s2"):
-        subprocess.run(["ovs-vsctl", "--if-exists", "del-br", bridge], check=False)
+    for switch in topo.load().switches:
+        subprocess.run(["ovs-vsctl", "--if-exists", "del-br", f"{prefix}{switch}"], check=False)
     subprocess.run(["pkill", "-f", f"ofp-tcp-listen-port {of_port}"], check=False)
     links = subprocess.run(["ip", "-o", "link"], capture_output=True, text=True).stdout
     for name in re.findall(rf"^\d+: ({prefix}[sh]\d+-eth\d+)[@:]", links, re.M):
@@ -169,24 +195,29 @@ def clean_network(prefix: str, of_port: int) -> None:
         subprocess.run(["ip", "link", "delete", name], check=False, stderr=subprocess.DEVNULL)
 
 
-def start_flood(hosts: dict, duration: int):
-    """Best-effort UDP flood at twice the link rate. Returns (server, client)."""
-    src, dst = (hosts[ip] for ip in COMPETITOR)
-    server = dst.popen(["iperf3", "-s", "-1", "-p", str(COMPETITOR_PORT)])
+def start_floods(hosts: dict, duration: int) -> list[tuple]:
+    """A best-effort UDP flood at twice the link rate on every path.
+    Returns (path, server, client) per flood; the client prints JSON (-J)."""
+    topology = topo.load()
+    pending = []
+    for i, flow in enumerate(topology.background):
+        src, dst = hosts[topology.ip(flow.src)], hosts[topology.ip(flow.dst)]
+        port = str(FLOOD_BASE_PORT + i)
+        pending.append((flow.path, dst.popen(["iperf3", "-s", "-1", "-p", port]), src, dst, port))
     time.sleep(0.5)
     rate = f"{2 * LINK_MBPS:g}M"
-    client = src.popen(
-        ["iperf3", "-c", dst.IP(), "-p", str(COMPETITOR_PORT), "-u", "-b", rate]
-        + ["-t", str(duration), "-J"]
-    )
-    return server, client
+    floods = []
+    for path, server, src, dst, port in pending:
+        cmd = ["iperf3", "-c", dst.IP(), "-p", port, "-u", "-b", rate, "-t", str(duration), "-J"]
+        floods.append((path, server, src.popen(cmd)))
+    return floods
 
 
 def measure_latency(hosts: dict, slices: list[SliceSpec], duration: int) -> dict[str, float]:
     targets = [s for s in slices if s.max_latency_ms is not None]
     if not targets:
         return {}
-    server, flood = start_flood(hosts, duration + 1)
+    floods = start_floods(hosts, duration + 1)
     # Each slice carries its operating traffic while it is pinged: the same load
     # it carries on the live network (slicing.config traffic model)
     load = []
@@ -205,21 +236,23 @@ def measure_latency(hosts: dict, slices: list[SliceSpec], duration: int) -> dict
         for s in targets
     }
     latency = {name: ping_p95_ms(p.communicate()[0].decode(), count) for name, p in pings.items()}
-    flood.communicate()
-    for p in [server, *load]:
+    for _, server, client in floods:
+        client.communicate()
+        server.kill()
+    for p in load:
         p.kill()
     return latency
 
 
 def measure_bandwidth(
     hosts: dict, slices: list[SliceSpec], duration: int
-) -> tuple[dict[str, float], float]:
-    """Returns throughput per slice and what the best-effort flood got, same window."""
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Returns throughput per slice and what each path's flood got, same window."""
     servers = []
     for i, s in enumerate(slices):
         port = str(SLICE_BASE_PORT + i)
         servers.append(hosts[str(s.dst_ip)].popen(["iperf3", "-s", "-1", "-p", port]))
-    flood_server, flood = start_flood(hosts, duration)
+    floods = start_floods(hosts, duration)
 
     clients = {}
     for i, s in enumerate(slices):
@@ -227,15 +260,15 @@ def measure_bandwidth(
         cmd = ["iperf3", "-c", str(s.dst_ip), "-p", port, "-t", str(duration), "-J"]
         clients[s.name] = hosts[str(s.src_ip)].popen(cmd)
     mbps = {name: received_mbps(c.communicate()[0]) for name, c in clients.items()}
-    flood_mbps = received_mbps(flood.communicate()[0])
+    flood_mbps = {path: received_mbps(client.communicate()[0]) for path, _, client in floods}
 
-    for p in [flood_server, *servers]:
+    for p in [*(server for _, server, _ in floods), *servers]:
         p.kill()
     return mbps, flood_mbps
 
 
-def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], float]:
-    """Returns slice results and the throughput the best-effort flood got."""
+def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], dict[str, float]]:
+    """Returns slice results and the throughput each path's best-effort flood got."""
     hosts = {h.IP(): h for h in net.hosts}
     latency = measure_latency(hosts, slices, duration)
     mbps, flood_mbps = measure_bandwidth(hosts, slices, duration)
@@ -248,27 +281,30 @@ def run(
     slices: list[SliceSpec],
     duration: int,
     queues: dict[str, QueueConfig] | None = None,
-) -> tuple[list[Result], float]:
+) -> tuple[list[Result], dict[str, float]]:
     from mininet.log import setLogLevel
     from mininet.net import Mininet
     from mininet.node import RemoteController
 
-    from network.topologies import Dumbbell, bottleneck_port
+    from network.topologies import FileTopo
 
     setLogLevel("warning")
     clean_network(TWIN_PREFIX, OF_PORT)
+    topology = topo.load()
 
     controller = start_controller(slices_file)
-    net = Mininet(topo=Dumbbell(prefix=TWIN_PREFIX), controller=None)
+    net = Mininet(topo=FileTopo(topology=topology, prefix=TWIN_PREFIX), controller=None)
     net.addController("c0", controller=RemoteController, ip="127.0.0.1", port=OF_PORT)
     try:
         net.start()
         net.waitConnected(timeout=10)
-        qos = qos_command(bottleneck_port(TWIN_PREFIX), slices, queues)
-        subprocess.run(qos, check=True, stdout=subprocess.DEVNULL)
+        setup = topology.delay_commands(TWIN_PREFIX)
+        setup += qos_commands(topology, slices, queues, TWIN_PREFIX)
+        for cmd in setup:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         if net.pingAll(timeout=1) > 0:
             raise RuntimeError("hosts cannot reach each other, see " + str(RYU_LOG))
-        console.print(f"measuring {len(slices)} slice(s) for {duration}s under a UDP flood...")
+        console.print(f"measuring {len(slices)} slice(s) for {duration}s under UDP floods...")
         return measure(net, slices, duration)
     finally:
         net.stop()
@@ -279,9 +315,10 @@ def _verdict(ok: bool) -> str:
     return "[green]PASS[/]" if ok else "[red]FAIL[/]"
 
 
-def print_results(results: list[Result], flood_mbps: float) -> None:
-    table = Table(title=f"Slice verification (link {LINK_MBPS:g} Mbit/s, best-effort flood)")
-    for col in ("slice", "path", "bandwidth", "latency p95", "result"):
+def print_results(results: list[Result], flood_mbps: dict[str, float]) -> None:
+    topology = topo.load()
+    table = Table(title=f"Slice verification (links {LINK_MBPS:g} Mbit/s, best-effort floods)")
+    for col in ("slice", "hosts", "path", "bandwidth", "latency p95", "result"):
         table.add_column(col)
     for r in results:
         target = f">= {r.spec.min_bandwidth_mbps:g}"
@@ -294,12 +331,14 @@ def print_results(results: list[Result], flood_mbps: float) -> None:
         table.add_row(
             r.spec.name,
             f"{r.spec.src_ip} -> {r.spec.dst_ip}",
+            slice_path(r.spec, topology),
             f"{bandwidth} {_verdict(r.bandwidth_ok)}",
             f"{latency} {_verdict(r.latency_ok)}" if latency != "-" else latency,
             _verdict(r.passed),
         )
     console.print(table)
-    console.print(f"best-effort flood (h3 -> h4) got {flood_mbps:.2f} Mbit/s")
+    for path, mbps in flood_mbps.items():
+        console.print(f"best-effort flood on the {path} path got {mbps:.2f} Mbit/s")
 
 
 def main(argv: list[str] | None = None) -> int:

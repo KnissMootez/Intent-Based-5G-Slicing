@@ -20,17 +20,20 @@ from rich.console import Console
 from slicing import llm
 from slicing.config import LINK_MBPS
 from slicing.spec import SliceFile, SliceSpec
+from slicing.topology import load as load_topology
 
-# Hosts a slice can use. h3/h4 are reserved for best-effort background traffic.
-SLICE_HOSTS = {h: f"10.0.0.{h[1:]}" for h in ("h1", "h2", "h5", "h6", "h7", "h8")}
+# Hosts a slice can use, from the topology file (the rest carry background traffic)
+_TOPOLOGY = load_topology()
+SLICE_HOSTS = {h: _TOPOLOGY.ip(h) for pair in _TOPOLOGY.slice_pairs for h in pair}
+PAIRS = ", ".join(f"{a}->{b}" for a, b in _TOPOLOGY.slice_pairs)
 HOST_OF_IP = {ip: h for h, ip in SLICE_HOSTS.items()}
 
 SYSTEM_PROMPT = f"""You configure network slices on an SDN transport network.
 Turn the user's request into exactly one tool call.
 
 Network: one shared bottleneck link of {LINK_MBPS:g} Mbit/s.
-Hosts available for slices: {", ".join(SLICE_HOSTS)}. Natural pairs are h1->h2, h5->h6
-and h7->h8. h3 and h4 carry background traffic only.
+Hosts available for slices: {", ".join(SLICE_HOSTS)}. Natural pairs are {PAIRS}.
+Other hosts carry background traffic only.
 Several slices can share the link. Each host pair carries at most one slice: if the user
 does not name hosts, pick a pair that no deployed slice uses. If the user names a pair
 that is already taken, refuse.

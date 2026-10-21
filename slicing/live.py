@@ -29,9 +29,16 @@ from rich.live import Live
 from rich.table import Table
 
 from slicing import metrics
+from slicing import topology as topo
 from slicing.config import LINK_MBPS, WIRE_OVERHEAD, offered_load_mbps, traffic_command
 from slicing.spec import SliceFile, SliceSpec
-from slicing.verify import COMPETITOR, clean_network, qos_command, start_controller
+from slicing.verify import (
+    FLOOD_BASE_PORT,
+    clean_network,
+    qos_commands,
+    slice_path,
+    start_controller,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOYED_FILE = ROOT / "slices" / "deployed.json"
@@ -46,16 +53,16 @@ TICK_S = 2
 SMOOTHING = 3  # rate shown = average of the last N ticks
 WARMUP_S = 20  # a new slice is "starting" until its traffic and ping window have settled
 TRAFFIC_BASE_PORT = 5200  # + queue id
-FLOOD_PORT = 5300
 PACED_TOLERANCE = 0.95  # rates are estimated from wire bytes; allow a little error
 
 
 # ------------------------------------------------------------------ pure parts
 
 
-def parse_queue_stats(text: str) -> dict[int, int]:
-    """Bytes sent per queue, from `ovs-ofctl -O OpenFlow13 queue-stats`."""
-    return {int(q): int(b) for q, b in re.findall(r"queue (\d+): bytes=(\d+)", text)}
+def parse_queue_stats(text: str) -> dict[tuple[int, int], int]:
+    """Bytes sent per (port, queue), from `ovs-ofctl -O OpenFlow13 queue-stats`."""
+    pattern = r"port (\d+) queue (\d+): bytes=(\d+)"
+    return {(int(p), int(q)): int(b) for p, q, b in re.findall(pattern, text)}
 
 
 def plan(
@@ -153,52 +160,62 @@ class LiveNetwork:
         from mininet.net import Mininet
         from mininet.node import RemoteController
 
-        from network.topologies import Dumbbell, bottleneck_port
+        from network.topologies import FileTopo
 
         setLogLevel("warning")
         clean_network(LIVE_PREFIX, OF_PORT)
+        self.topology = topo.load()
         self.controller = start_controller(None, OF_PORT, WSAPI_PORT, RYU_LOG)
-        self.net = Mininet(topo=Dumbbell(prefix=LIVE_PREFIX), controller=None)
+        self.net = Mininet(
+            topo=FileTopo(topology=self.topology, prefix=LIVE_PREFIX), controller=None
+        )
         self.net.addController("c0", controller=RemoteController, ip="127.0.0.1", port=OF_PORT)
         self.net.start()
         self.net.waitConnected(timeout=10)
-        self.net.pingAll(timeout=1)  # warm up L2 learning
-        self.port = bottleneck_port(LIVE_PREFIX)
+        for cmd in self.topology.delay_commands(LIVE_PREFIX):
+            subprocess.run(cmd, check=True)
         self.hosts = {h.IP(): h for h in self.net.hosts}
 
         self.applied = SliceFile(slices=[])
         self.traffic: dict[str, SliceTraffic] = {}
         self.events: deque[str] = deque(maxlen=6)
-        self.samples: dict[int, deque[float]] = {}
-        self.last_bytes: dict[int, int] = {}
+        self.samples: dict[tuple[int, int], deque[float]] = {}  # (port, queue) -> rates
+        self.last_bytes: dict[tuple[int, int], int] = {}
         self.last_time = time.time()
         self.gone: list[str] = []  # removed since the last metrics update
         self.applied_at: dict[str, float] = {}
 
         metrics.serve(LINK_MBPS)
         self.apply_queues()
-        self.flood = self._start_flood()
-        self.event(f"live network up: link {LINK_MBPS:g} Mbit/s, best-effort flood running")
+        self.flood = self._start_floods()
+        paths = ", ".join(f"{p} {self.topology.rtt_ms(p):g} ms" for p in self.topology.paths)
+        self.event(f"live network up: {LINK_MBPS:g} Mbit/s per path ({paths}), floods running")
 
-    def _start_flood(self) -> list:
-        src, dst = (self.hosts[ip] for ip in COMPETITOR)
+    def _start_floods(self) -> list:
+        """A best-effort UDP flood on every path, running until stopped."""
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        server = dst.popen(["iperf3", "-s", "-p", str(FLOOD_PORT)], **quiet)
-        time.sleep(0.3)
-        rate = f"{2 * LINK_MBPS:g}M"
-        client = src.popen(
-            ["iperf3", "-c", dst.IP(), "-p", str(FLOOD_PORT), "-u", "-b", rate, "-t", "0"],
-            **quiet,
-        )
-        return [server, client]
+        procs = []
+        for i, flow in enumerate(self.topology.background):
+            src = self.hosts[self.topology.ip(flow.src)]
+            dst = self.hosts[self.topology.ip(flow.dst)]
+            port = str(FLOOD_BASE_PORT + i)
+            procs.append(dst.popen(["iperf3", "-s", "-p", port], **quiet))
+            time.sleep(0.3)
+            rate = f"{2 * LINK_MBPS:g}M"
+            cmd = ["iperf3", "-c", dst.IP(), "-p", port, "-u", "-b", rate, "-t", "0"]
+            procs.append(src.popen(cmd, **quiet))
+        return procs
+
+    def uplink(self, path: str) -> int:
+        return self.topology.uplink(path)
 
     def event(self, text: str) -> None:
         self.events.append(f"{datetime.now():%H:%M:%S}  {text}")
 
     def apply_queues(self, desired: SliceFile | None = None) -> None:
         desired = desired or self.applied
-        cmd = qos_command(self.port, desired.slices, desired.queues)
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        for cmd in qos_commands(self.topology, desired.slices, desired.queues, LIVE_PREFIX):
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
     # ---------------------------------------------------------------- reconcile
 
@@ -229,9 +246,11 @@ class LiveNetwork:
         self.apply_queues(desired)  # queues first, so new rules point at existing queues
         for s in to_add:
             body = {"name": s.name, "src_ip": str(s.src_ip), "dst_ip": str(s.dst_ip)}
-            httpx.post(f"{API}/slices", json={**body, "queue_id": s.queue_id}, timeout=5)
+            body |= {"queue_id": s.queue_id, "path": slice_path(s, self.topology)}
+            httpx.post(f"{API}/slices", json=body, timeout=5)
             self.traffic[s.name] = SliceTraffic(self.hosts, s)
-            self.event(f"[green]applied[/] {s.name} (queue {s.queue_id})")
+            path = slice_path(s, self.topology)
+            self.event(f"[green]applied[/] {s.name} (queue {s.queue_id}, {path} path)")
             metrics.record_change(s.name, "applied")
             self.applied_at[s.name] = time.time()
         if desired.queues != self.applied.queues and not to_add and not to_remove:
@@ -246,27 +265,32 @@ class LiveNetwork:
                 self.event(f"[yellow]restarted traffic[/] for {name}")
 
     def sample(self) -> None:
+        ingress = f"{LIVE_PREFIX}{self.topology.ingress}"
         out = subprocess.run(
-            ["ovs-ofctl", "-O", "OpenFlow13", "queue-stats", self.port.split("-")[0], "3"],
+            ["ovs-ofctl", "-O", "OpenFlow13", "queue-stats", ingress],
             capture_output=True,
             text=True,
         ).stdout
         now = time.time()
         elapsed = now - self.last_time
-        for queue, total in parse_queue_stats(out).items():
-            delta = total - self.last_bytes.get(queue, total)
-            self.last_bytes[queue] = total
+        for key, total in parse_queue_stats(out).items():
+            delta = total - self.last_bytes.get(key, total)
+            self.last_bytes[key] = total
             if delta < 0:  # queue was rebuilt, counters restarted
                 continue
             wire_mbps = delta * 8 / elapsed / 1e6
-            self.samples.setdefault(queue, deque(maxlen=SMOOTHING)).append(wire_mbps)
+            self.samples.setdefault(key, deque(maxlen=SMOOTHING)).append(wire_mbps)
         self.last_time = now
 
-    def data_mbps(self, queue: int) -> float | None:
-        """Smoothed data rate of a queue (wire rate minus header overhead)."""
-        if not self.samples.get(queue):
+    def data_mbps(self, path: str, queue: int) -> float | None:
+        """Smoothed data rate of a queue on a path's uplink (wire rate minus headers)."""
+        rates = self.samples.get((self.uplink(path), queue))
+        if not rates:
             return None
-        return sum(self.samples[queue]) / len(self.samples[queue]) / WIRE_OVERHEAD
+        return sum(rates) / len(rates) / WIRE_OVERHEAD
+
+    def best_effort(self) -> dict[str, float | None]:
+        return {path: self.data_mbps(path, 0) for path in self.topology.paths}
 
     # ------------------------------------------------------------------ display
 
@@ -274,7 +298,7 @@ class LiveNetwork:
         """Current state of every slice; shown in the table and written to STATUS_FILE."""
         rows = []
         for s in self.applied.slices:
-            rate = self.data_mbps(s.queue_id)
+            rate = self.data_mbps(slice_path(s, self.topology), s.queue_id)
             p95 = None
             ok = rate is not None and bandwidth_ok(s, rate)
             if s.max_latency_ms is not None:
@@ -283,6 +307,7 @@ class LiveNetwork:
             starting = time.time() - self.applied_at.get(s.name, 0) < WARMUP_S
             rows.append(
                 {
+                    "path": slice_path(s, self.topology),
                     "spec": s,
                     "rate_mbps": rate,
                     "latency_p95_ms": p95,
@@ -295,11 +320,12 @@ class LiveNetwork:
     def write_status(self) -> None:
         """Publish the current state: JSON file and Prometheus metrics."""
         status = self.status()
-        metrics.update(status, self.data_mbps(0), self.gone)
+        metrics.update(status, self.best_effort(), self.gone)
         self.gone = []
         rows = [
             {
                 "name": r["spec"].name,
+                "path": slice_path(r["spec"], self.topology),
                 "min_bandwidth_mbps": r["spec"].min_bandwidth_mbps,
                 "max_latency_ms": r["spec"].max_latency_ms,
                 "offered_mbps": offered_load_mbps(r["spec"]),
@@ -311,12 +337,12 @@ class LiveNetwork:
             for r in status
         ]
         STATUS_FILE.parent.mkdir(exist_ok=True)
-        body = {"time": time.time(), "best_effort_mbps": self.data_mbps(0), "slices": rows}
+        body = {"time": time.time(), "best_effort_mbps": self.best_effort(), "slices": rows}
         STATUS_FILE.write_text(json.dumps(body, indent=2) + "\n")
 
     def render(self) -> Group:
-        table = Table(title=f"Live network · link {LINK_MBPS:g} Mbit/s · {DEPLOYED_FILE.name}")
-        for col in ("slice", "path", "guaranteed", "now", "latency p95", "status"):
+        table = Table(title=f"Live network · {LINK_MBPS:g} Mbit/s per path · {DEPLOYED_FILE.name}")
+        for col in ("slice", "hosts", "path", "guaranteed", "now", "latency p95", "status"):
             table.add_column(col)
         for row in self.status():
             s, rate, p95 = row["spec"], row["rate_mbps"], row["latency_p95_ms"]
@@ -332,6 +358,7 @@ class LiveNetwork:
             table.add_row(
                 s.name,
                 f"{s.src_ip} -> {s.dst_ip}",
+                slice_path(s, self.topology),
                 f"{target} Mbit/s",
                 now,
                 latency,
@@ -339,15 +366,17 @@ class LiveNetwork:
                 if row["starting"]
                 else ("[green]OK[/]" if row["ok"] else "[red]BELOW TARGET[/]"),
             )
-        best_effort = self.data_mbps(0)
-        table.add_row(
-            "[dim]best effort[/]",
-            f"[dim]{COMPETITOR[0]} -> {COMPETITOR[1]}[/]",
-            "[dim]none[/]",
-            "…" if best_effort is None else f"[dim]{best_effort:.1f} Mbit/s[/]",
-            "-",
-            "[dim]leftover[/]",
-        )
+        for flow in self.topology.background:
+            rate = self.data_mbps(flow.path, 0)
+            table.add_row(
+                "[dim]best effort[/]",
+                f"[dim]{self.topology.ip(flow.src)} -> {self.topology.ip(flow.dst)}[/]",
+                f"[dim]{flow.path}[/]",
+                "[dim]none[/]",
+                "…" if rate is None else f"[dim]{rate:.1f} Mbit/s[/]",
+                "-",
+                "[dim]leftover[/]",
+            )
         return Group(table, *self.events)
 
     def stop(self) -> None:

@@ -1,6 +1,6 @@
 {
   "uid": "slicing-live",
-  "title": "Intent-based slicing · live network",
+  "title": "Intent-based slicing Â· live network",
   "description": "Every deployed slice against its targets, measured on the live network. Markers show when the agent applied or removed a slice.",
   "tags": [
     "slicing",
@@ -127,7 +127,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Best effort (leftover)",
+      "title": "Best effort (leftover, all paths)",
       "gridPos": {
         "x": 12,
         "y": 0,
@@ -141,7 +141,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "best_effort_mbps"
+          "expr": "sum(best_effort_mbps)"
         }
       ],
       "options": {
@@ -164,7 +164,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Bottleneck link",
+      "title": "Capacity per path",
       "gridPos": {
         "x": 18,
         "y": 0,
@@ -223,12 +223,12 @@
         {
           "refId": "B",
           "expr": "slice_guaranteed_mbps",
-          "legendFormat": "{{slice}} · guaranteed"
+          "legendFormat": "{{slice}} Â· guaranteed"
         },
         {
           "refId": "C",
           "expr": "best_effort_mbps",
-          "legendFormat": "best effort"
+          "legendFormat": "best effort · {{path}}"
         }
       ],
       "options": {
@@ -280,8 +280,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "best effort"
+              "id": "byRegexp",
+              "options": "best effort.*"
             },
             "properties": [
               {
@@ -303,7 +303,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Latency p95 (solid) vs budget (dashed) � log scale",
+      "title": "Latency p95 (solid) vs budget (dashed) · log scale",
       "gridPos": {
         "x": 0,
         "y": 14,
@@ -323,7 +323,7 @@
         {
           "refId": "B",
           "expr": "slice_latency_target_ms",
-          "legendFormat": "{{slice}} · budget"
+          "legendFormat": "{{slice}} Â· budget"
         }
       ],
       "options": {

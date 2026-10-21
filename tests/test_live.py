@@ -1,8 +1,9 @@
 import math
 
-from network.topologies import Dumbbell, bottleneck_port
+from network.topologies import FileTopo, uplink_intf
 from slicing.live import bandwidth_ok, parse_queue_stats, parse_rtt, plan
 from slicing.spec import SliceSpec
+from slicing.topology import load as load_topology
 
 QUEUE_STATS = """OFPST_QUEUE reply (OF1.3) (xid=0x2): 3 queues
   port 3 queue 0: bytes=1200, pkts=10, errors=0, duration=12.5s
@@ -22,7 +23,7 @@ def spec(name, queue_id, mbps=10):
 
 
 def test_queue_stats_are_parsed_per_queue():
-    assert parse_queue_stats(QUEUE_STATS) == {0: 1200, 1: 987654321, 2: 0}
+    assert parse_queue_stats(QUEUE_STATS) == {(3, 0): 1200, (3, 1): 987654321, (3, 2): 0}
 
 
 def test_plan_adds_new_removes_gone_and_replaces_changed():
@@ -43,11 +44,13 @@ def test_ping_lines():
 
 
 def test_test_copy_has_its_own_node_names():
-    live, twin = Dumbbell(), Dumbbell(prefix="t")
-    assert set(live.switches()) == {"s1", "s2"}
-    assert set(twin.switches()) == {"ts1", "ts2"}
+    topology = load_topology()
+    live, twin = FileTopo(topology=topology), FileTopo(topology=topology, prefix="t")
+    assert set(live.switches()) == {"s1", "s2", "s3", "s4", "s5"}
+    assert set(twin.switches()) == {"ts1", "ts2", "ts3", "ts4", "ts5"}
     assert "th1" in twin.hosts() and "h1" not in twin.hosts()
-    assert bottleneck_port("t") == "ts1-eth3"
+    assert uplink_intf(topology, "fast", "t") == "ts1-eth5"
+    assert uplink_intf(topology, "slow") == "s1-eth6"
 
 
 def test_paced_slice_is_ok_when_it_gets_what_it_sends():

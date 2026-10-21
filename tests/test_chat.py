@@ -67,6 +67,7 @@ def test_list_slices_shows_hosts_and_targets(deployed):
             "min_bandwidth_mbps": 40,
             "max_bandwidth_mbps": None,
             "max_latency_ms": None,
+            "path": None,
         }
     ]
 

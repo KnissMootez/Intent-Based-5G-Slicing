@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from slicing import llm, verify
+from slicing import topology as topo
 from slicing.config import LINK_MBPS, WIRE_OVERHEAD, default_queue, guaranteed_total
 from slicing.intent import Refusal, parse_intent
 from slicing.spec import QueueConfig, SliceFile, SliceSpec
@@ -144,14 +145,31 @@ def unique_name(spec: SliceSpec, deployed: SliceFile) -> SliceSpec:
     return spec.model_copy(update={"name": f"{spec.name}-{spec.queue_id}"})
 
 
-def capacity_problem(queues: dict[str, QueueConfig], link_mbps: float = LINK_MBPS) -> str | None:
-    total = guaranteed_total(list(queues.values()))
-    if total > link_mbps:
-        return (
-            f"guaranteed rates would total {total:.2f} Mbit/s on the wire, more than the"
-            f" {link_mbps} Mbit/s link"
-        )
+def capacity_problem(
+    queues: dict[str, QueueConfig],
+    paths: dict[str, str] | None = None,
+    link_mbps: float = LINK_MBPS,
+) -> str | None:
+    """Guarantees must fit per path: each path is its own link. `paths` maps slice
+    name -> path (missing = default path)."""
+    paths = paths or {}
+    by_path: dict[str, list[QueueConfig]] = {}
+    for name, queue in queues.items():
+        by_path.setdefault(paths.get(name, "default"), []).append(queue)
+    for path, path_queues in by_path.items():
+        total = guaranteed_total(path_queues)
+        if total > link_mbps:
+            where = "" if path == "default" else f" on the {path} path"
+            return (
+                f"guaranteed rates would total {total:.2f} Mbit/s on the wire{where}, more than"
+                f" the {link_mbps:g} Mbit/s link"
+            )
     return None
+
+
+def paths_of(slices: list[SliceSpec]) -> dict[str, str]:
+    default = topo.load().default_path
+    return {s.name: s.path or default for s in slices}
 
 
 # -------------------------------------------------------------------- repair
@@ -296,7 +314,9 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
         )
 
     # Checked in code before measuring: no queue setting can make this work
-    if problem := capacity_problem({**frozen, spec.name: queue}):
+    if problem := capacity_problem(
+        {**frozen, spec.name: queue}, paths_of([*deployed.slices, spec])
+    ):
         return refuse(intent, f"{spec.name} does not fit: {problem}")
     console.print(f"[bold cyan]AI:[/] {explanation}\n")
 
@@ -307,7 +327,8 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
             candidate = SliceFile(slices=[*deployed.slices, spec], queues=queues)
         except ValidationError as e:
             return refuse(intent, f"conflicts with a deployed slice: {e.errors()[0]['msg']}")
-        if problem := capacity_problem(queues):  # a repair proposal can overcommit too
+        # a repair proposal can overcommit too
+        if problem := capacity_problem(queues, paths_of(candidate.slices)):
             return refuse(intent, f"repair proposal does not fit: {problem}")
 
         console.rule(

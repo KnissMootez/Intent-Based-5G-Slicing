@@ -22,6 +22,7 @@ class SliceSpec(BaseModel):
         default=None, gt=0, description="cap; None = may borrow the whole link"
     )
     max_latency_ms: float | None = Field(default=None, gt=0, description="p95 round-trip time")
+    path: str | None = Field(default=None, description="named path; None = the default path")
 
     @model_validator(mode="after")
     def _consistent(self):
