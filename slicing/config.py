@@ -41,8 +41,11 @@ OPERATING_LOAD = 0.8
 
 # Best-effort floods offer this multiple of the link rate. Anything above 1 keeps
 # the best-effort queue full; more only burns CPU.
-# Note: lowering it from 2 did NOT remove the latency spikes on the fast path
-# (p95 still 3-21 ms on a 2 ms path); their cause is still under investigation.
+#
+# Latency spikes seen during development (p95 3-26 ms on a 2 ms path) came from
+# other workloads on the same machine, not from this network: on a quiet machine
+# the same test gives p95 2.2 ms with every flood running (NOTES.md). Measure on a
+# quiet machine; the test copy and the live network share its CPU.
 FLOOD_FACTOR = 1.2
 
 # Latency is measured over this many times the bandwidth test's duration: more
