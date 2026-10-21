@@ -1,4 +1,4 @@
-.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent deployed remove-slice reset-slices clean-mininet
+.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent chat deployed remove-slice reset-slices clean-mininet
 
 RYU_VENV ?= $(HOME)/.venvs/5g-slicing-ryu
 SLICES ?= slices/stage1.json
@@ -35,8 +35,11 @@ monitoring:       ## Prometheus + Grafana for the live network: http://localhost
 monitoring-down:  ## stop Prometheus + Grafana
 	docker compose -f monitoring/compose.yaml down
 
-agent:            ## intent -> verified slice with self-repair: make agent INTENT="..."
-	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.agent "$(INTENT)"
+agent:            ## intent -> verified slice: make agent INTENT="..." [REPLACES=name]
+	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.agent "$(INTENT)" $(if $(REPLACES),--replaces $(REPLACES))
+
+chat:             ## talk to the system: deploy, change, remove, ask for status
+	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.chat
 
 deployed:         ## list the slices currently deployed
 	python -m slicing.agent --list

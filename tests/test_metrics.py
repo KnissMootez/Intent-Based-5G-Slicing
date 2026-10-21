@@ -57,3 +57,10 @@ def test_lost_pings_are_capped_for_the_graph():
     row = {"spec": lossy, "rate_mbps": 2.0, "latency_p95_ms": float("inf"), "ok": False}
     metrics.update([row], 50, [])
     assert value("slice_latency_p95_ms", "metrics-lossy") == metrics.LOST_PING_MS
+
+
+def test_starting_slices_are_not_judged_yet():
+    new = URLLC.model_copy(update={"name": "metrics-starting"})
+    row = {"spec": new, "rate_mbps": 0.0, "latency_p95_ms": 1000.0, "ok": False, "starting": True}
+    metrics.update([row], 50, [])
+    assert value("slice_ok", "metrics-starting") is None

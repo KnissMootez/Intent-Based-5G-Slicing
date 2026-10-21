@@ -11,6 +11,7 @@ from slicing.agent import (
     repair_message,
     to_decision,
     unique_name,
+    without,
 )
 from slicing.config import LINK_MBPS
 from slicing.intent import describe_deployed
@@ -107,3 +108,37 @@ def test_llm_errors_are_summarised_without_a_traceback():
     response = httpx.Response(500, request=request)
     err = openai.InternalServerError("Failed to generate completions", response=response, body=None)
     assert llm_error(err) == "InternalServerError (HTTP 500)"
+
+
+def test_without_drops_one_slice_and_its_queue():
+    deployed = SliceFile(
+        slices=[SPEC, VIDEO],
+        queues={"video": QueueConfig(min_mbps=40, max_mbps=100)},
+    )
+    rest = without(deployed, "video")
+    assert [s.name for s in rest.slices] == ["exact-1"]
+    assert rest.queues == {}
+
+
+def test_impossible_floor_is_refused_before_measuring(tmp_path, monkeypatch):
+    import slicing.agent as agent_module
+
+    deployed_file = tmp_path / "deployed.json"
+    old = make_slice(
+        name="embb-h5-h6", src_ip="10.0.0.5", dst_ip="10.0.0.6", max_bandwidth_mbps=None
+    )
+    deployed_file.write_text(SliceFile(slices=[old]).model_dump_json())
+    monkeypatch.setattr(agent_module, "DEPLOYED_FILE", deployed_file)
+    monkeypatch.setattr(agent_module, "LOG_FILE", tmp_path / "log.jsonl")
+    greedy = old.model_copy(update={"min_bandwidth_mbps": LINK_MBPS * 0.99})
+    monkeypatch.setattr(agent_module, "parse_intent", lambda *a, **k: (greedy, "explained"))
+
+    def must_not_measure(*a, **k):
+        raise AssertionError("verifier should not run")
+
+    monkeypatch.setattr(agent_module.verify, "run", must_not_measure)
+
+    outcome = agent_module.run_agent("video at 99", 10, replaces="embb-h5-h6")
+    assert not outcome.deployed
+    assert "on the wire" in outcome.summary
+    assert SliceFile.model_validate_json(deployed_file.read_text()).slices == [old]  # untouched

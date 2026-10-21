@@ -17,7 +17,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -239,14 +239,40 @@ def llm_error(e: Exception) -> str:
     return f"{type(e).__name__}" + (f" (HTTP {status})" if status else "")
 
 
-def refuse(intent: str, reason: str) -> bool:
+@dataclass
+class Outcome:
+    """What happened to one request; the chat agent reads this to answer the user."""
+
+    deployed: bool
+    summary: str
+    slice: str | None = None
+    explanation: str = ""  # the intent model's own account of what it configured
+    attempts: list[dict] = field(default_factory=list)  # queue rates in here are internal
+    targets: dict | None = None  # what the user asked for: report these, not queue rates
+
+
+def refuse(intent: str, reason: str) -> Outcome:
     console.print(f"[yellow]REFUSED:[/] {reason}")
     log({"intent": intent, "outcome": "refused", "reason": reason})
-    return False
+    return Outcome(False, f"refused: {reason}")
 
 
-def run_agent(intent: str, duration: int) -> bool:
-    deployed = load_deployed()
+def without(deployed: SliceFile, name: str) -> SliceFile:
+    """The deployed set minus one slice (and its queue)."""
+    return SliceFile(
+        slices=[s for s in deployed.slices if s.name != name],
+        queues={n: q for n, q in deployed.queues.items() if n != name},
+    )
+
+
+def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcome:
+    """Deploy a new slice, or with `replaces`, change an existing one make-before-break:
+    the new version is verified in place of the old one, and the old one keeps running
+    untouched unless the new version passes."""
+    current = load_deployed()
+    if replaces is not None and replaces not in {s.name for s in current.slices}:
+        return refuse(intent, f"no deployed slice named {replaces}")
+    deployed = without(current, replaces) if replaces else current  # the slices to keep
     try:
         spec, explanation = parse_intent(intent, deployed.slices, next_queue_id(deployed))
     except openai.APIError as e:
@@ -256,6 +282,18 @@ def run_agent(intent: str, duration: int) -> bool:
     spec = unique_name(spec, deployed)
     frozen = deployed_queues(deployed)
     queue = default_queue(spec, LINK_MBPS)
+    targets = spec.model_dump(
+        include={"min_bandwidth_mbps", "max_bandwidth_mbps", "max_latency_ms"}
+    )
+
+    # Physics first: if the floor cannot fit on the wire, no measurement is needed
+    if (needed := spec.min_bandwidth_mbps * WIRE_OVERHEAD) > LINK_MBPS:
+        return refuse(
+            intent,
+            f"{spec.min_bandwidth_mbps:g} Mbit/s of data needs {needed:.1f} Mbit/s on the wire"
+            f" (headers included), more than the {LINK_MBPS:g} Mbit/s link; at most"
+            f" {LINK_MBPS / WIRE_OVERHEAD:.1f} Mbit/s fits",
+        )
 
     # Checked in code before measuring: no queue setting can make this work
     if problem := capacity_problem({**frozen, spec.name: queue}):
@@ -289,13 +327,15 @@ def run_agent(intent: str, duration: int) -> bool:
         if all(r.passed for r in results):
             DEPLOYED_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
             still_ok = f"; {len(existing)} existing slice(s) still meet their targets"
-            console.print(
-                f"[bold green]DEPLOYED[/] {spec.name} after {attempt} attempt(s)"
-                + (still_ok if existing else "")
+            summary = f"deployed {spec.name} after {attempt} attempt(s)" + (
+                still_ok if existing else ""
             )
-            log({**base, "outcome": "deployed"})
-            confirm_live(spec.name)
-            return True
+            console.print(f"[bold green]DEPLOYED[/] {summary[len('deployed ') :]}")
+            if replaces:
+                summary += f" (replaces {replaces})"
+            log({**base, "outcome": "deployed", "replaces": replaces})
+            live = confirm_live(spec.name)
+            return Outcome(True, f"{summary}; {live}", spec.name, explanation, history, targets)
         if broken := [r.spec.name for r in existing if not r.passed]:
             console.print(f"[red]would break deployed slice(s):[/] {', '.join(broken)}")
         if attempt == MAX_ATTEMPTS:
@@ -309,13 +349,15 @@ def run_agent(intent: str, duration: int) -> bool:
         if isinstance(decision, GiveUp):
             console.print(f"[yellow]AI gave up:[/] {decision.reason}")
             log({**base, "outcome": "gave_up", "reason": decision.reason})
-            return False
+            summary = f"not deployed, gave up: {decision.reason}"
+            return Outcome(False, summary, spec.name, explanation, history, targets)
         console.print(f"[bold cyan]AI repair:[/] {decision.reason}")
         log({**base, "outcome": "repairing", "reason": decision.reason})
         queue = decision.queue
 
     console.print(f"[red]NOT DEPLOYED[/]: targets still missed after {MAX_ATTEMPTS} attempts")
-    return False
+    summary = f"not deployed: targets still missed after {MAX_ATTEMPTS} attempts"
+    return Outcome(False, summary, spec.name, explanation, history, targets)
 
 
 def print_deployed() -> None:
@@ -334,20 +376,23 @@ def print_deployed() -> None:
         )
 
 
-def confirm_live(name: str, timeout: float = 15) -> None:
+def confirm_live(name: str, timeout: float = 15) -> str:
     """Wait for the live network (make live) to report the slice as active."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             active = httpx.get(LIVE_API, timeout=2).json()
         except httpx.HTTPError:
-            console.print("live network not running: `make live` will apply it on start")
-            return
+            message = "live network not running: `make live` will apply it on start"
+            console.print(message)
+            return message
         if any(s["name"] == name for s in active):
             console.print(f"[bold green]LIVE[/] {name} is active on the live network")
-            return
+            return "active on the live network"
         time.sleep(1)
-    console.print(f"[yellow]live network has not picked up {name} yet[/]")
+    message = f"live network has not picked up {name} yet"
+    console.print(f"[yellow]{message}[/]")
+    return message
 
 
 def remove_slice(name: str) -> bool:
@@ -355,11 +400,7 @@ def remove_slice(name: str) -> bool:
     if name not in {s.name for s in deployed.slices}:
         console.print(f"no deployed slice named {name}")
         return False
-    remaining = SliceFile(
-        slices=[s for s in deployed.slices if s.name != name],
-        queues={n: q for n, q in deployed.queues.items() if n != name},
-    )
-    DEPLOYED_FILE.write_text(remaining.model_dump_json(indent=2) + "\n")
+    DEPLOYED_FILE.write_text(without(deployed, name).model_dump_json(indent=2) + "\n")
     log({"outcome": "removed", "slice": name})
     console.print(f"removed {name}; the live network drops it within seconds")
     return True
@@ -371,6 +412,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration", type=int, default=10, help="seconds per measurement")
     parser.add_argument("--list", action="store_true", help="show deployed slices")
     parser.add_argument("--remove", metavar="NAME", help="remove one deployed slice")
+    parser.add_argument(
+        "--replaces", metavar="NAME", help="change this deployed slice into the intent"
+    )
     parser.add_argument("--reset", action="store_true", help="remove all deployed slices")
     args = parser.parse_args(argv)
 
@@ -388,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.geteuid() != 0:
         sys.exit("needs root (Mininet): use `make agent INTENT=...`")
     load_dotenv(ROOT / ".env")
-    return 0 if run_agent(args.intent, args.duration) else 1
+    return 0 if run_agent(args.intent, args.duration, args.replaces).deployed else 1
 
 
 if __name__ == "__main__":

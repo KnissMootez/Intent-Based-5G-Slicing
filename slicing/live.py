@@ -44,6 +44,7 @@ API = f"http://127.0.0.1:{WSAPI_PORT}"
 RYU_LOG = Path("/tmp/live-ryu.log")
 TICK_S = 2
 SMOOTHING = 3  # rate shown = average of the last N ticks
+WARMUP_S = 20  # a new slice is "starting" until its traffic and ping window have settled
 TRAFFIC_BASE_PORT = 5200  # + queue id
 FLOOD_PORT = 5300
 PACED_TOLERANCE = 0.95  # rates are estimated from wire bytes; allow a little error
@@ -172,6 +173,7 @@ class LiveNetwork:
         self.last_bytes: dict[int, int] = {}
         self.last_time = time.time()
         self.gone: list[str] = []  # removed since the last metrics update
+        self.applied_at: dict[str, float] = {}
 
         metrics.serve(LINK_MBPS)
         self.apply_queues()
@@ -231,6 +233,7 @@ class LiveNetwork:
             self.traffic[s.name] = SliceTraffic(self.hosts, s)
             self.event(f"[green]applied[/] {s.name} (queue {s.queue_id})")
             metrics.record_change(s.name, "applied")
+            self.applied_at[s.name] = time.time()
         if desired.queues != self.applied.queues and not to_add and not to_remove:
             self.event("queue rates updated")
         self.applied = desired
@@ -277,7 +280,16 @@ class LiveNetwork:
             if s.max_latency_ms is not None:
                 p95 = self.traffic[s.name].latency_p95()
                 ok = ok and p95 is not None and p95 <= s.max_latency_ms
-            rows.append({"spec": s, "rate_mbps": rate, "latency_p95_ms": p95, "ok": ok})
+            starting = time.time() - self.applied_at.get(s.name, 0) < WARMUP_S
+            rows.append(
+                {
+                    "spec": s,
+                    "rate_mbps": rate,
+                    "latency_p95_ms": p95,
+                    "ok": ok,
+                    "starting": starting,
+                }
+            )
         return rows
 
     def write_status(self) -> None:
@@ -294,6 +306,7 @@ class LiveNetwork:
                 "rate_mbps": r["rate_mbps"],
                 "latency_p95_ms": r["latency_p95_ms"],
                 "ok": r["ok"],
+                "starting": r["starting"],  # applied < WARMUP_S ago: numbers not settled yet
             }
             for r in status
         ]
@@ -322,7 +335,9 @@ class LiveNetwork:
                 f"{target} Mbit/s",
                 now,
                 latency,
-                "[green]OK[/]" if row["ok"] else "[red]BELOW TARGET[/]",
+                "[cyan]STARTING[/]"
+                if row["starting"]
+                else ("[green]OK[/]" if row["ok"] else "[red]BELOW TARGET[/]"),
             )
         best_effort = self.data_mbps(0)
         table.add_row(

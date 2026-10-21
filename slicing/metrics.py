@@ -34,8 +34,8 @@ def serve(link_mbps: float) -> None:
 
 
 def measured(row: dict) -> bool:
-    """True once every number the slice is judged on has been measured."""
-    if row["rate_mbps"] is None:
+    """True once the slice has warmed up and every number it is judged on is measured."""
+    if row.get("starting") or row["rate_mbps"] is None:
         return False
     return row["spec"].max_latency_ms is None or row["latency_p95_ms"] is not None
 
