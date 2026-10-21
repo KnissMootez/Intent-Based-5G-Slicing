@@ -29,7 +29,13 @@ from rich.console import Console
 from rich.table import Table
 
 from slicing import topology as topo
-from slicing.config import LINK_MBPS, default_queue, traffic_command
+from slicing.config import (
+    FLOOD_FACTOR,
+    LATENCY_WINDOW_FACTOR,
+    LINK_MBPS,
+    default_queue,
+    traffic_command,
+)
 from slicing.spec import QueueConfig, SliceSpec, load_slice_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -205,7 +211,7 @@ def start_floods(hosts: dict, duration: int) -> list[tuple]:
         port = str(FLOOD_BASE_PORT + i)
         pending.append((flow.path, dst.popen(["iperf3", "-s", "-1", "-p", port]), src, dst, port))
     time.sleep(0.5)
-    rate = f"{2 * LINK_MBPS:g}M"
+    rate = f"{FLOOD_FACTOR * LINK_MBPS:g}M"
     floods = []
     for path, server, src, dst, port in pending:
         cmd = ["iperf3", "-c", dst.IP(), "-p", port, "-u", "-b", rate, "-t", str(duration), "-J"]
@@ -217,6 +223,7 @@ def measure_latency(hosts: dict, slices: list[SliceSpec], duration: int) -> dict
     targets = [s for s in slices if s.max_latency_ms is not None]
     if not targets:
         return {}
+    duration *= LATENCY_WINDOW_FACTOR
     floods = start_floods(hosts, duration + 1)
     # Each slice carries its operating traffic while it is pinged: the same load
     # it carries on the live network (slicing.config traffic model)

@@ -7,6 +7,8 @@ from slicing.agent import (
     Adjust,
     GiveUp,
     capacity_problem,
+    guaranteed_by_path,
+    latency_precheck,
     next_queue_id,
     repair_message,
     to_decision,
@@ -142,3 +144,39 @@ def test_impossible_floor_is_refused_before_measuring(tmp_path, monkeypatch):
     assert not outcome.deployed
     assert "on the wire" in outcome.summary
     assert SliceFile.model_validate_json(deployed_file.read_text()).slices == [old]  # untouched
+
+
+def test_repair_can_move_a_slice_to_another_path():
+    d = to_decision(
+        "adjust_queue", {"min_mbps": 10.5, "max_mbps": 100, "path": "fast", "reason": "x"}
+    )
+    assert isinstance(d, Adjust) and d.path == "fast"
+    stay = to_decision("adjust_queue", {"min_mbps": 10.5, "max_mbps": 100, "reason": "x"})
+    assert stay.path is None
+    assert isinstance(
+        to_decision("adjust_queue", {"min_mbps": 1, "max_mbps": 2, "path": "scenic", "reason": ""}),
+        GiveUp,
+    )
+
+
+def test_latency_target_below_the_paths_round_trip_fails_without_measuring():
+    surgery = make_slice(max_latency_ms=10, max_bandwidth_mbps=None)
+    assert "14 ms" in latency_precheck(surgery.model_copy(update={"path": "slow"}))
+    assert latency_precheck(surgery.model_copy(update={"path": "fast"})) is None
+    assert latency_precheck(make_slice(path="slow")) is None  # no latency target
+
+
+def test_capacity_is_counted_per_path():
+    video = make_slice(
+        name="video",
+        src_ip="10.0.0.5",
+        dst_ip="10.0.0.6",
+        queue_id=2,
+        min_bandwidth_mbps=40,
+        max_bandwidth_mbps=None,
+        path="slow",
+    )
+    deployed = SliceFile(slices=[SPEC, video])
+    totals = guaranteed_by_path(deployed)
+    assert set(totals) == {"fast", "slow"}
+    assert round(totals["slow"], 1) == 41.8

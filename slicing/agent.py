@@ -42,9 +42,10 @@ MAX_ATTEMPTS = 3
 
 console = Console()
 
-REPAIR_PROMPT = f"""You tune the OVS HTB queue of a new network slice that failed verification.
+REPAIR_PROMPT = f"""You repair a new network slice that failed verification.
 
-The new slice's targets are fixed. You must never change them, only its queue rates.
+The new slice's targets are fixed. You must never change them. You may change its queue
+rates and the path it takes.
 Other slices may already be deployed. They are frozen: you cannot change them, and the
 new slice must not break them. Every attempt measures all slices together.
 
@@ -58,7 +59,14 @@ targets times {WIRE_OVERHEAD:.4f} (TCP/IP/Ethernet header overhead).
 - If an existing slice fails, the new slice is taking its capacity: lower the new slice's
   max_mbps so the existing slices get theirs back, as long as the new slice can still
   meet its own targets. If it cannot, give up.
-- Latency comes from queueing, not from rates: a slice alone in its queue is usually fast.
+- Latency comes from the path and from queueing. Each path's round trip from propagation
+  alone is listed under "paths". If the latency target fails and the slice's path has a
+  round trip close to or above the target, move it to a faster path (adjust_queue with
+  path). A path's capacity is separate: check the slice still fits there.
+- A slice alone in its queue is usually fast. This network is emulated on one machine, so
+  latency also has random spikes from CPU load that no queue setting changes: if latency
+  fails on a path whose round trip is well under the target, lowering or raising queue
+  rates is not a fix. Keep the queue as it was (or move paths if one is clearly faster).
 - Use the history of earlier attempts: estimate how measured data rate scales with the
   queue rate, and size the next step from that instead of guessing.
 - Aim inside the target range with a safety margin, never exactly at its edge:
@@ -69,8 +77,9 @@ targets times {WIRE_OVERHEAD:.4f} (TCP/IP/Ethernet header overhead).
   rate by at least 3% next time. An unchanged measurement is not evidence that the
   traffic source is limited.
 
-Call adjust_queue with the new rates and a one-sentence reason. Call give_up only when
-no queue setting can meet the targets without breaking deployed slices, for example when
+Call adjust_queue with the new rates (and a new path if moving it) and a one-sentence
+reason. Call give_up only when no queue setting or path can meet the targets without
+breaking deployed slices, for example when
 the queue already runs at the link rate and still delivers too little, and explain why
 in one sentence.
 """
@@ -86,6 +95,11 @@ REPAIR_TOOLS = [
                 "properties": {
                     "min_mbps": {"type": "number"},
                     "max_mbps": {"type": "number"},
+                    "path": {
+                        "type": "string",
+                        "enum": list(topo.load().paths),
+                        "description": "move the slice to this path; leave out to keep it",
+                    },
                     "reason": {"type": "string"},
                 },
                 "required": ["min_mbps", "max_mbps", "reason"],
@@ -111,6 +125,7 @@ REPAIR_TOOLS = [
 class Adjust:
     queue: QueueConfig
     reason: str
+    path: str | None = None  # move the slice to this path
 
 
 @dataclass
@@ -167,6 +182,30 @@ def capacity_problem(
     return None
 
 
+def guaranteed_by_path(deployed: SliceFile) -> dict[str, float]:
+    """Wire Mbit/s already guaranteed to deployed slices, per path."""
+    paths = paths_of(deployed.slices)
+    totals: dict[str, float] = {}
+    for name, queue in deployed_queues(deployed).items():
+        totals[paths[name]] = totals.get(paths[name], 0) + queue.min_mbps
+    return totals
+
+
+def latency_precheck(spec: SliceSpec) -> str | None:
+    """A latency target below the path's propagation round trip fails for sure."""
+    if spec.max_latency_ms is None:
+        return None
+    topology = topo.load()
+    path = spec.path or topology.default_path
+    rtt = topology.rtt_ms(path)
+    if rtt >= spec.max_latency_ms:
+        return (
+            f"the {path} path's round trip is {rtt:g} ms from propagation alone, at or above"
+            f" the {spec.max_latency_ms:g} ms target"
+        )
+    return None
+
+
 def paths_of(slices: list[SliceSpec]) -> dict[str, str]:
     default = topo.load().default_path
     return {s.name: s.path or default for s in slices}
@@ -187,7 +226,10 @@ def to_decision(tool_name: str, args: dict, link_mbps: float = LINK_MBPS) -> Adj
         return GiveUp(f"model proposed an invalid queue: {e}")
     if queue.max_mbps > link_mbps:
         return GiveUp(f"model proposed {queue.max_mbps} Mbit/s, above the {link_mbps} link")
-    return Adjust(queue, args.get("reason", ""))
+    path = args.get("path")
+    if path is not None and path not in topo.load().paths:
+        return GiveUp(f"model proposed an unknown path: {path}")
+    return Adjust(queue, args.get("reason", ""), path)
 
 
 def attempt_record(
@@ -195,6 +237,7 @@ def attempt_record(
 ) -> dict:
     return {
         "attempt": attempt,
+        "path": verify.slice_path(new.spec, topo.load()),
         "queue": queue.model_dump(),
         "measured_mbps": round(new.measured_mbps, 3),
         "latency_p95_ms": new.latency_ms,
@@ -219,6 +262,9 @@ def repair_message(spec: SliceSpec, deployed: list[SliceSpec], history: list[dic
             "new_slice_targets": targets,
             "deployed_slices": frozen,
             "link_mbps": LINK_MBPS,
+            "paths": {
+                name: {"round_trip_ms": topo.load().rtt_ms(name)} for name in topo.load().paths
+            },
             "attempts": history,
         },
         indent=2,
@@ -292,7 +338,9 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
         return refuse(intent, f"no deployed slice named {replaces}")
     deployed = without(current, replaces) if replaces else current  # the slices to keep
     try:
-        spec, explanation = parse_intent(intent, deployed.slices, next_queue_id(deployed))
+        spec, explanation = parse_intent(
+            intent, deployed.slices, next_queue_id(deployed), guaranteed_by_path(deployed)
+        )
     except openai.APIError as e:
         return refuse(intent, f"LLM unavailable, nothing changed: {llm_error(e)}")
     if isinstance(spec, Refusal):
@@ -331,24 +379,38 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
         if problem := capacity_problem(queues, paths_of(candidate.slices)):
             return refuse(intent, f"repair proposal does not fit: {problem}")
 
+        path = spec.path or topo.load().default_path
         console.rule(
-            f"attempt {attempt}/{MAX_ATTEMPTS} · {spec.name}: queue"
+            f"attempt {attempt}/{MAX_ATTEMPTS} · {spec.name} on the {path} path: queue"
             f" {queue.min_mbps:.3f}-{queue.max_mbps:.3f} Mbit/s on the wire"
             f" · {len(deployed.slices)} deployed slice(s) re-verified"
         )
-        CANDIDATE_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
-        results, flood_mbps = verify.run(CANDIDATE_FILE, candidate.slices, duration, queues)
-        verify.print_results(results, flood_mbps)
+        if reason := latency_precheck(spec):
+            # Known from the topology: measuring would only confirm the failure
+            console.print(f"[yellow]not measured:[/] {reason}")
+            history.append(
+                {
+                    "attempt": attempt,
+                    "path": path,
+                    "queue": queue.model_dump(),
+                    "not_measured": reason,
+                }
+            )
+            base = {"intent": intent, "spec": spec.model_dump(), **history[-1]}
+            results = []
+        else:
+            CANDIDATE_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
+            results, flood_mbps = verify.run(CANDIDATE_FILE, candidate.slices, duration, queues)
+            verify.print_results(results, flood_mbps)
+            new = next(r for r in results if r.spec.name == spec.name)
+            existing = [r for r in results if r.spec.name != spec.name]
+            history.append(attempt_record(attempt, queue, new, existing))
+            base = {"intent": intent, "spec": spec.model_dump(), **history[-1]}
 
-        new = next(r for r in results if r.spec.name == spec.name)
-        existing = [r for r in results if r.spec.name != spec.name]
-        history.append(attempt_record(attempt, queue, new, existing))
-        base = {"intent": intent, "spec": spec.model_dump(), **history[-1]}
-
-        if all(r.passed for r in results):
+        if results and all(r.passed for r in results):
             DEPLOYED_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
             still_ok = f"; {len(existing)} existing slice(s) still meet their targets"
-            summary = f"deployed {spec.name} after {attempt} attempt(s)" + (
+            summary = f"deployed {spec.name} on the {path} path after {attempt} attempt(s)" + (
                 still_ok if existing else ""
             )
             console.print(f"[bold green]DEPLOYED[/] {summary[len('deployed ') :]}")
@@ -357,7 +419,7 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
             log({**base, "outcome": "deployed", "replaces": replaces})
             live = confirm_live(spec.name)
             return Outcome(True, f"{summary}; {live}", spec.name, explanation, history, targets)
-        if broken := [r.spec.name for r in existing if not r.passed]:
+        if results and (broken := [r.spec.name for r in existing if not r.passed]):
             console.print(f"[red]would break deployed slice(s):[/] {', '.join(broken)}")
         if attempt == MAX_ATTEMPTS:
             log({**base, "outcome": "out_of_attempts"})
@@ -373,8 +435,11 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
             summary = f"not deployed, gave up: {decision.reason}"
             return Outcome(False, summary, spec.name, explanation, history, targets)
         console.print(f"[bold cyan]AI repair:[/] {decision.reason}")
-        log({**base, "outcome": "repairing", "reason": decision.reason})
+        log({**base, "outcome": "repairing", "reason": decision.reason, "new_path": decision.path})
         queue = decision.queue
+        if decision.path and decision.path != path:
+            console.print(f"moving {spec.name} from the {path} path to the {decision.path} path")
+            spec = spec.model_copy(update={"path": decision.path})
 
     console.print(f"[red]NOT DEPLOYED[/]: targets still missed after {MAX_ATTEMPTS} attempts")
     summary = f"not deployed: targets still missed after {MAX_ATTEMPTS} attempts"
@@ -392,7 +457,8 @@ def print_deployed() -> None:
         cap = f"-{s.max_bandwidth_mbps:g}" if s.max_bandwidth_mbps else "+"
         lat = f", <= {s.max_latency_ms:g} ms" if s.max_latency_ms else ""
         console.print(
-            f"{s.name}: {s.src_ip} -> {s.dst_ip}, {s.min_bandwidth_mbps:g}{cap} Mbit/s{lat}"
+            f"{s.name}: {s.src_ip} -> {s.dst_ip} via {s.path or topo.load().default_path},"
+            f" {s.min_bandwidth_mbps:g}{cap} Mbit/s{lat}"
             f" (queue {s.queue_id}: {q.min_mbps:.3f}-{q.max_mbps:.3f} on the wire)"
         )
 

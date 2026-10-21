@@ -1,4 +1,4 @@
-from slicing.intent import Refusal, to_spec
+from slicing.intent import Refusal, describe_paths, to_spec
 from slicing.spec import SliceSpec
 
 SURGERY = {
@@ -53,3 +53,17 @@ def test_bandwidth_cap_is_passed_through():
 def test_names_are_built_by_code_not_the_model():
     spec = to_spec("create_slice", {**SURGERY, "name": "whatever-the-model-says"})
     assert spec.name == "urllc-h1-h2"
+
+
+def test_path_is_passed_through_and_checked():
+    assert to_spec("create_slice", {**SURGERY, "path": "fast"}).path == "fast"
+    assert to_spec("create_slice", SURGERY).path is None  # default path
+    unknown = to_spec("create_slice", {**SURGERY, "path": "scenic"})
+    assert isinstance(unknown, Refusal)
+    assert "scenic" in unknown.reason
+
+
+def test_the_model_sees_each_paths_delay_and_free_capacity():
+    text = describe_paths({"slow": 41.8})
+    assert "fast: round trip 2 ms, 100 of 100 Mbit/s free" in text
+    assert "slow: round trip 14 ms, 58 of 100 Mbit/s free" in text

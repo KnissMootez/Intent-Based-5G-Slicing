@@ -31,10 +31,11 @@ HOST_OF_IP = {ip: h for h, ip in SLICE_HOSTS.items()}
 SYSTEM_PROMPT = f"""You configure network slices on an SDN transport network.
 Turn the user's request into exactly one tool call.
 
-Network: one shared bottleneck link of {LINK_MBPS:g} Mbit/s.
+Network: slices enter at {_TOPOLOGY.ingress} and can take one of several paths, each its
+own {LINK_MBPS:g} Mbit/s link (current state of each path is listed at the end).
 Hosts available for slices: {", ".join(SLICE_HOSTS)}. Natural pairs are {PAIRS}.
 Other hosts carry background traffic only.
-Several slices can share the link. Each host pair carries at most one slice: if the user
+Several slices can share a path. Each host pair carries at most one slice: if the user
 does not name hosts, pick a pair that no deployed slice uses. If the user names a pair
 that is already taken, refuse.
 
@@ -59,6 +60,12 @@ Rules:
   set the minimum to the slice type's typical value, but at most half the maximum,
   so the slice has a range to work in. Never set minimum and maximum equal unless the
   user explicitly asks for an exact rate.
+- Choose a path for every slice. A path's round trip is pure propagation delay;
+  queueing under load adds more. With a latency target, pick a path whose round trip
+  is at most half the target. Without a latency target, prefer the path with the longer
+  round trip if it has room: that keeps low-latency capacity free for slices that need
+  it. Never pick a path without enough unguaranteed capacity for the slice's minimum.
+  If the user names a path, use it. Say in the explanation which path and why.
 - Bandwidths are data rates. Do not add anything for protocol headers: the system
   converts data rates to wire rates itself.
 """
@@ -84,6 +91,11 @@ TOOLS = [
                         "type": "number",
                         "description": "leave out if the request has no latency target",
                     },
+                    "path": {
+                        "type": "string",
+                        "enum": list(_TOPOLOGY.paths),
+                        "description": "which path the slice takes",
+                    },
                     "explanation": {
                         "type": "string",
                         "description": "2-3 sentences for the user: what you set up, what you "
@@ -95,6 +107,7 @@ TOOLS = [
                     "src_host",
                     "dst_host",
                     "min_bandwidth_mbps",
+                    "path",
                     "explanation",
                 ],
             },
@@ -126,6 +139,26 @@ def slice_name(slice_type: str, src_host: str, dst_host: str) -> str:
     return f"{slice_type.lower()}-{src_host}-{dst_host}"
 
 
+def _known_path(path: str | None) -> str | None:
+    if path is not None and path not in _TOPOLOGY.paths:
+        raise KeyError(f"path {path}")
+    return path
+
+
+def describe_paths(guaranteed: dict[str, float] | None = None) -> str:
+    """Each path's round trip and free capacity. guaranteed: wire Mbit/s already
+    promised to deployed slices, per path."""
+    guaranteed = guaranteed or {}
+    lines = ["Paths (round trip = propagation only; free = not yet guaranteed to a slice):"]
+    for name in _TOPOLOGY.paths:
+        free = LINK_MBPS - guaranteed.get(name, 0)
+        lines.append(
+            f"- {name}: round trip {_TOPOLOGY.rtt_ms(name):g} ms,"
+            f" {free:.0f} of {LINK_MBPS:g} Mbit/s free"
+        )
+    return "\n".join(lines)
+
+
 def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusal:
     """Turn the LLM's tool call into a validated spec (or a refusal)."""
     if tool_name == "refuse":
@@ -141,6 +174,7 @@ def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusa
             min_bandwidth_mbps=args["min_bandwidth_mbps"],
             max_bandwidth_mbps=args.get("max_bandwidth_mbps"),
             max_latency_ms=args.get("max_latency_ms"),
+            path=_known_path(args.get("path")),
         )
     except KeyError as e:
         return Refusal(f"model used an unknown host or left out a field: {e}")
@@ -155,21 +189,27 @@ def describe_deployed(deployed: list[SliceSpec]) -> str:
     lines = ["Slices already deployed (their host pairs are taken):"]
     for s in deployed:
         cap = f", max {s.max_bandwidth_mbps:g}" if s.max_bandwidth_mbps else ""
+        path = s.path or _TOPOLOGY.default_path
         lines.append(
             f"- {s.name}: {HOST_OF_IP.get(str(s.src_ip))} -> {HOST_OF_IP.get(str(s.dst_ip))},"
-            f" min {s.min_bandwidth_mbps:g} Mbit/s{cap}"
+            f" min {s.min_bandwidth_mbps:g} Mbit/s{cap}, {path} path"
         )
     return "\n".join(lines)
 
 
 def parse_intent(
-    intent: str, deployed: list[SliceSpec] = (), queue_id: int = 1
+    intent: str,
+    deployed: list[SliceSpec] = (),
+    queue_id: int = 1,
+    guaranteed: dict[str, float] | None = None,
 ) -> tuple[SliceSpec | Refusal, str]:
-    """Returns the spec (or refusal) and the model's own explanation of what it did."""
+    """Returns the spec (or refusal) and the model's own explanation of what it did.
+    guaranteed: wire Mbit/s already promised per path, for choosing a path."""
+    context = "\n".join([SYSTEM_PROMPT, describe_deployed(deployed), describe_paths(guaranteed)])
     response = llm.client().chat.completions.create(
         model=llm.model(),
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT + "\n" + describe_deployed(deployed)},
+            {"role": "system", "content": context},
             {"role": "user", "content": intent},
         ],
         tools=TOOLS,

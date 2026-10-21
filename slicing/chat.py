@@ -36,6 +36,8 @@ slice host pairs {PAIRS}. You act only through tools.
   language. Resolve references from the conversation ("it", "the video one") and include
   every target the user gave. The tool verifies the slice by measurement before deploying
   it. Report what it returns, with the measured numbers.
+- Every slice runs on a path (list_slices shows which). To move one, use change_slice
+  with a request that names the new path.
 - Changing a slice: call change_slice with its name and a complete request for the new
   version. Never remove and redeploy instead: change_slice keeps the old version running
   until the new one passes verification, so a failed change loses nothing.
@@ -43,6 +45,7 @@ slice host pairs {PAIRS}. You act only through tools.
 - Questions about the current state: live_status for live measurements, list_slices for
   what is deployed. A slice with "starting": true was applied less than 20 s ago: its
   numbers are not settled yet, so say it is starting up, not that it is failing.
+  The network is emulated on a laptop: latency has occasional spikes from CPU load.
 - When reporting a slice, quote the user's targets ("targets" in tool results) and the
   measured values. Queue rates ("queue", min_mbps/max_mbps) are internal wire settings
   with header overhead added: never present them as the slice's guarantee.
@@ -142,7 +145,7 @@ def list_slices() -> dict:
                 "min_bandwidth_mbps": s.min_bandwidth_mbps,
                 "max_bandwidth_mbps": s.max_bandwidth_mbps,
                 "max_latency_ms": s.max_latency_ms,
-                "path": s.path,
+                "path": s.path or agent.topo.load().default_path,
             }
             for s in deployed.slices
         ]

@@ -39,6 +39,16 @@ def guaranteed_total(queues: list[QueueConfig]) -> float:
 # like control traffic; every other slice is greedy and takes what it can get.
 OPERATING_LOAD = 0.8
 
+# Best-effort floods offer this multiple of the link rate. Anything above 1 keeps
+# the best-effort queue full; more only burns CPU.
+# Note: lowering it from 2 did NOT remove the latency spikes on the fast path
+# (p95 still 3-21 ms on a 2 ms path); their cause is still under investigation.
+FLOOD_FACTOR = 1.2
+
+# Latency is measured over this many times the bandwidth test's duration: more
+# pings give a steadier p95 (a longer window, not a retry).
+LATENCY_WINDOW_FACTOR = 2
+
 
 def offered_load_mbps(spec: SliceSpec) -> float | None:
     """Data rate a slice sends in operation; None = greedy (as fast as it is allowed)."""

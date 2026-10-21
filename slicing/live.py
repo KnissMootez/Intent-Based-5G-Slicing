@@ -30,7 +30,13 @@ from rich.table import Table
 
 from slicing import metrics
 from slicing import topology as topo
-from slicing.config import LINK_MBPS, WIRE_OVERHEAD, offered_load_mbps, traffic_command
+from slicing.config import (
+    FLOOD_FACTOR,
+    LINK_MBPS,
+    WIRE_OVERHEAD,
+    offered_load_mbps,
+    traffic_command,
+)
 from slicing.spec import SliceFile, SliceSpec
 from slicing.verify import (
     FLOOD_BASE_PORT,
@@ -53,6 +59,7 @@ TICK_S = 2
 SMOOTHING = 3  # rate shown = average of the last N ticks
 WARMUP_S = 20  # a new slice is "starting" until its traffic and ping window have settled
 TRAFFIC_BASE_PORT = 5200  # + queue id
+LATENCY_WINDOW = 60  # pings in the live p95 (30 s at 2 per second)
 PACED_TOLERANCE = 0.95  # rates are estimated from wire bytes; allow a little error
 
 
@@ -112,7 +119,7 @@ class SliceTraffic:
         time.sleep(0.3)
         self.client = self.src.popen(self.client_cmd, **self.QUIET)
         self.ping = None
-        self.rtts: deque[float] = deque(maxlen=20)
+        self.rtts: deque[float] = deque(maxlen=LATENCY_WINDOW)
         if spec.max_latency_ms is not None:
             self.ping = self.src.popen(["ping", "-O", "-i", "0.5", self.dst.IP()], text=True)
             threading.Thread(target=self._read_pings, args=(self.ping,), daemon=True).start()
@@ -201,7 +208,7 @@ class LiveNetwork:
             port = str(FLOOD_BASE_PORT + i)
             procs.append(dst.popen(["iperf3", "-s", "-p", port], **quiet))
             time.sleep(0.3)
-            rate = f"{2 * LINK_MBPS:g}M"
+            rate = f"{FLOOD_FACTOR * LINK_MBPS:g}M"
             cmd = ["iperf3", "-c", dst.IP(), "-p", port, "-u", "-b", rate, "-t", "0"]
             procs.append(src.popen(cmd, **quiet))
         return procs
