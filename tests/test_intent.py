@@ -2,7 +2,6 @@ from slicing.intent import Refusal, to_spec
 from slicing.spec import SliceSpec
 
 SURGERY = {
-    "name": "remote-surgery",
     "slice_type": "URLLC",
     "src_host": "h1",
     "dst_host": "h2",
@@ -49,3 +48,8 @@ def test_bandwidth_cap_is_passed_through():
     spec = to_spec("create_slice", {**SURGERY, "max_bandwidth_mbps": 2})
     assert spec.max_bandwidth_mbps == 2
     assert to_spec("create_slice", SURGERY).max_bandwidth_mbps is None
+
+
+def test_names_are_built_by_code_not_the_model():
+    spec = to_spec("create_slice", {**SURGERY, "name": "whatever-the-model-says"})
+    assert spec.name == "urllc-h1-h2"

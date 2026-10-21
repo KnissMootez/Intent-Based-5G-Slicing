@@ -1,4 +1,4 @@
-.PHONY: setup lint format test test-integration controller verify live agent deployed remove-slice reset-slices clean-mininet
+.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent deployed remove-slice reset-slices clean-mininet
 
 RYU_VENV ?= $(HOME)/.venvs/5g-slicing-ryu
 SLICES ?= slices/stage1.json
@@ -27,6 +27,13 @@ verify:           ## measure every slice in $(SLICES) under contention (needs su
 
 live:             ## run the live network; follows slices/deployed.json (Ctrl+C to stop)
 	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.live
+
+monitoring:       ## Prometheus + Grafana for the live network: http://localhost:3000
+	docker compose -f monitoring/compose.yaml up -d
+	@echo "Grafana: http://localhost:3000   Prometheus: http://localhost:9090"
+
+monitoring-down:  ## stop Prometheus + Grafana
+	docker compose -f monitoring/compose.yaml down
 
 agent:            ## intent -> verified slice with self-repair: make agent INTENT="..."
 	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.agent "$(INTENT)"

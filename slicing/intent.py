@@ -69,7 +69,6 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "short kebab-case name"},
                     "slice_type": {"type": "string", "enum": ["URLLC", "eMBB", "mMTC"]},
                     "src_host": {"type": "string", "enum": list(SLICE_HOSTS)},
                     "dst_host": {"type": "string", "enum": list(SLICE_HOSTS)},
@@ -89,7 +88,6 @@ TOOLS = [
                     },
                 },
                 "required": [
-                    "name",
                     "slice_type",
                     "src_host",
                     "dst_host",
@@ -119,6 +117,12 @@ class Refusal:
     reason: str
 
 
+def slice_name(slice_type: str, src_host: str, dst_host: str) -> str:
+    """Predictable names (e.g. urllc-h1-h2), so commands and scripts can rely on them.
+    Unique because each host pair carries at most one slice."""
+    return f"{slice_type.lower()}-{src_host}-{dst_host}"
+
+
 def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusal:
     """Turn the LLM's tool call into a validated spec (or a refusal)."""
     if tool_name == "refuse":
@@ -127,7 +131,7 @@ def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusa
         return Refusal(f"model called an unknown tool: {tool_name}")
     try:
         return SliceSpec(
-            name=args["name"],
+            name=slice_name(args["slice_type"], args["src_host"], args["dst_host"]),
             src_ip=SLICE_HOSTS[args["src_host"]],
             dst_ip=SLICE_HOSTS[args["dst_host"]],
             queue_id=queue_id,

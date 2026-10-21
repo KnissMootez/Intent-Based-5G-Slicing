@@ -95,3 +95,15 @@ def test_llm_is_told_which_host_pairs_are_taken():
     assert "No slices" in describe_deployed([])
     text = describe_deployed([VIDEO])
     assert "video: h5 -> h6" in text
+
+
+def test_llm_errors_are_summarised_without_a_traceback():
+    import httpx
+    import openai
+
+    from slicing.agent import llm_error
+
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    response = httpx.Response(500, request=request)
+    err = openai.InternalServerError("Failed to generate completions", response=response, body=None)
+    assert llm_error(err) == "InternalServerError (HTTP 500)"

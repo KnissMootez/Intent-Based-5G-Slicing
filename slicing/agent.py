@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import openai
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from rich.console import Console
@@ -233,6 +234,11 @@ def log(event: dict) -> None:
 # ---------------------------------------------------------------------- loop
 
 
+def llm_error(e: Exception) -> str:
+    status = getattr(e, "status_code", None)
+    return f"{type(e).__name__}" + (f" (HTTP {status})" if status else "")
+
+
 def refuse(intent: str, reason: str) -> bool:
     console.print(f"[yellow]REFUSED:[/] {reason}")
     log({"intent": intent, "outcome": "refused", "reason": reason})
@@ -241,7 +247,10 @@ def refuse(intent: str, reason: str) -> bool:
 
 def run_agent(intent: str, duration: int) -> bool:
     deployed = load_deployed()
-    spec, explanation = parse_intent(intent, deployed.slices, next_queue_id(deployed))
+    try:
+        spec, explanation = parse_intent(intent, deployed.slices, next_queue_id(deployed))
+    except openai.APIError as e:
+        return refuse(intent, f"LLM unavailable, nothing changed: {llm_error(e)}")
     if isinstance(spec, Refusal):
         return refuse(intent, spec.reason)
     spec = unique_name(spec, deployed)
@@ -293,7 +302,10 @@ def run_agent(intent: str, duration: int) -> bool:
             log({**base, "outcome": "out_of_attempts"})
             break
 
-        decision = ask_for_repair(spec, deployed.slices, history)
+        try:
+            decision = ask_for_repair(spec, deployed.slices, history)
+        except openai.APIError as e:
+            decision = GiveUp(f"LLM unavailable during repair, nothing deployed: {llm_error(e)}")
         if isinstance(decision, GiveUp):
             console.print(f"[yellow]AI gave up:[/] {decision.reason}")
             log({**base, "outcome": "gave_up", "reason": decision.reason})

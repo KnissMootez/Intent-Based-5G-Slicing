@@ -1,0 +1,35 @@
+# Monitoring for the live network: Prometheus scrapes `make live` on :8000,
+# Grafana shows the dashboard on http://localhost:3000 (no login needed to view).
+#
+#   make monitoring        # start
+#   make monitoring-down   # stop
+#
+# Host networking: both containers reach the live network's metrics on
+# localhost:8000, and the UIs are on localhost:9090 and localhost:3000.
+name: slicing-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    network_mode: host
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    network_mode: host
+    depends_on: [prometheus]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: admin  # local demo only; log in as admin to edit
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/slicing.json
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    restart: unless-stopped

@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 2s  # the live network updates every 2 s
+
+scrape_configs:
+  - job_name: live-network
+    static_configs:
+      - targets: ["localhost:8000"]

@@ -9,6 +9,7 @@ Every deployed slice carries continuous traffic, and a best-effort UDP flood
 runs the whole time, so the table shows each slice holding its target under load.
 
     make live          # Ctrl+C to stop
+    make monitoring    # Grafana on http://localhost:3000 (metrics: :8000/metrics)
 """
 
 import json
@@ -27,6 +28,7 @@ from rich.console import Group
 from rich.live import Live
 from rich.table import Table
 
+from slicing import metrics
 from slicing.config import LINK_MBPS, WIRE_OVERHEAD, offered_load_mbps, traffic_command
 from slicing.spec import SliceFile, SliceSpec
 from slicing.verify import COMPETITOR, clean_network, qos_command, start_controller
@@ -89,21 +91,41 @@ def parse_rtt(line: str) -> float | None:
 
 
 class SliceTraffic:
-    """Continuous TCP traffic through one slice, plus pings if it has a latency target."""
+    """Continuous traffic through one slice (slicing.config traffic model), plus
+    pings if it has a latency target. Restarts any part that stops."""
+
+    QUIET = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
     def __init__(self, hosts: dict, spec: SliceSpec):
-        src, dst = hosts[str(spec.src_ip)], hosts[str(spec.dst_ip)]
-        port = str(TRAFFIC_BASE_PORT + spec.queue_id)
-        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        self.procs = [dst.popen(["iperf3", "-s", "-p", port], **quiet)]
+        self.src, self.dst = hosts[str(spec.src_ip)], hosts[str(spec.dst_ip)]
+        self.port = TRAFFIC_BASE_PORT + spec.queue_id
+        self.client_cmd = traffic_command(spec, self.dst.IP(), self.port) + ["-t", "0"]
+        self.server = self._start_server()
         time.sleep(0.3)
-        cmd = traffic_command(spec, dst.IP(), int(port)) + ["-t", "0"]  # runs until stopped
-        self.procs.append(src.popen(cmd, **quiet))
+        self.client = self.src.popen(self.client_cmd, **self.QUIET)
+        self.ping = None
         self.rtts: deque[float] = deque(maxlen=20)
         if spec.max_latency_ms is not None:
-            ping = src.popen(["ping", "-O", "-i", "0.5", dst.IP()], text=True)
-            self.procs.append(ping)
-            threading.Thread(target=self._read_pings, args=(ping,), daemon=True).start()
+            self.ping = self.src.popen(["ping", "-O", "-i", "0.5", self.dst.IP()], text=True)
+            threading.Thread(target=self._read_pings, args=(self.ping,), daemon=True).start()
+
+    def _start_server(self):
+        return self.dst.popen(["iperf3", "-s", "-p", str(self.port)], **self.QUIET)
+
+    def ensure_running(self) -> bool:
+        """Restart the sender (and receiver) if they stopped, e.g. when the sender
+        started before the receiver was listening on a busy CPU. True if restarted."""
+        if self.client.poll() is None:
+            return False
+        if self.server.poll() is not None:
+            self.server = self._start_server()
+            time.sleep(0.3)
+        self.client = self.src.popen(self.client_cmd, **self.QUIET)
+        return True
+
+    @property
+    def procs(self) -> list:
+        return [p for p in (self.server, self.client, self.ping) if p is not None]
 
     def _read_pings(self, ping) -> None:
         for line in ping.stdout:
@@ -149,7 +171,9 @@ class LiveNetwork:
         self.samples: dict[int, deque[float]] = {}
         self.last_bytes: dict[int, int] = {}
         self.last_time = time.time()
+        self.gone: list[str] = []  # removed since the last metrics update
 
+        metrics.serve(LINK_MBPS)
         self.apply_queues()
         self.flood = self._start_flood()
         self.event(f"live network up: link {LINK_MBPS:g} Mbit/s, best-effort flood running")
@@ -198,17 +222,25 @@ class LiveNetwork:
             self.traffic.pop(name).stop()
             if name not in want:
                 self.event(f"[yellow]removed[/] {name}")
+                metrics.record_change(name, "removed")
+                self.gone.append(name)
         self.apply_queues(desired)  # queues first, so new rules point at existing queues
         for s in to_add:
             body = {"name": s.name, "src_ip": str(s.src_ip), "dst_ip": str(s.dst_ip)}
             httpx.post(f"{API}/slices", json={**body, "queue_id": s.queue_id}, timeout=5)
             self.traffic[s.name] = SliceTraffic(self.hosts, s)
             self.event(f"[green]applied[/] {s.name} (queue {s.queue_id})")
+            metrics.record_change(s.name, "applied")
         if desired.queues != self.applied.queues and not to_add and not to_remove:
             self.event("queue rates updated")
         self.applied = desired
 
     # ------------------------------------------------------------------ measure
+
+    def keep_traffic_running(self) -> None:
+        for name, traffic in self.traffic.items():
+            if traffic.ensure_running():
+                self.event(f"[yellow]restarted traffic[/] for {name}")
 
     def sample(self) -> None:
         out = subprocess.run(
@@ -249,6 +281,10 @@ class LiveNetwork:
         return rows
 
     def write_status(self) -> None:
+        """Publish the current state: JSON file and Prometheus metrics."""
+        status = self.status()
+        metrics.update(status, self.data_mbps(0), self.gone)
+        self.gone = []
         rows = [
             {
                 "name": r["spec"].name,
@@ -259,7 +295,7 @@ class LiveNetwork:
                 "latency_p95_ms": r["latency_p95_ms"],
                 "ok": r["ok"],
             }
-            for r in self.status()
+            for r in status
         ]
         STATUS_FILE.parent.mkdir(exist_ok=True)
         body = {"time": time.time(), "best_effort_mbps": self.data_mbps(0), "slices": rows}
@@ -316,6 +352,7 @@ def main() -> int:
         with Live(live.render(), refresh_per_second=1) as screen:
             while True:
                 live.reconcile()
+                live.keep_traffic_running()
                 time.sleep(TICK_S)
                 live.sample()
                 live.write_status()
