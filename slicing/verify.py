@@ -49,6 +49,19 @@ FLOOD_BASE_PORT = 5300  # one best-effort flood per path (topology "background")
 SLICE_BASE_PORT = 5201
 LOAD_BASE_PORT = 5401  # operating traffic during the latency phase
 PING_INTERVAL_S = 0.2
+
+# Busy-machine guard. Before measuring, each slice's path is pinged while the test
+# copy is idle. On a quiet machine an idle path answers within ~0.3 ms of its own
+# delay; more jitter than this means other programs are competing for the CPU, and
+# every latency result would be noise (see NOTES.md: p95 2.2 ms quiet vs 12-19 ms busy).
+CALM_PINGS = 30
+CALM_MAX_JITTER_MS = 3.0
+
+
+class MachineBusy(RuntimeError):
+    """The machine is too busy for trustworthy measurements; nothing was measured."""
+
+
 CAP_TOLERANCE = 1.05  # measurement noise allowed above a bandwidth cap
 RYU_LOG = Path("/tmp/verify-ryu.log")
 
@@ -138,6 +151,18 @@ def received_mbps(iperf3_json: str) -> float:
         return end["sum_received"]["bits_per_second"] / 1e6
     udp = end["sum"]  # UDP: sent rate minus what the receiver reported lost
     return udp["bits_per_second"] * (1 - udp["lost_percent"] / 100) / 1e6
+
+
+def busy_problem(jitter_ms: dict[str, float], limit_ms: float = CALM_MAX_JITTER_MS) -> str | None:
+    """jitter_ms: per slice, idle-path p95 minus the path's own round trip."""
+    noisy = {name: j for name, j in jitter_ms.items() if j > limit_ms}
+    if not noisy:
+        return None
+    worst = max(noisy.values())
+    return (
+        f"machine too busy to measure reliably: an idle path already shows up to {worst:.1f} ms"
+        f" of jitter (limit {limit_ms:g} ms); close other heavy programs and try again"
+    )
 
 
 def ping_p95_ms(ping_output: str, sent: int) -> float:
@@ -274,6 +299,22 @@ def measure_bandwidth(
     return mbps, flood_mbps
 
 
+def calibrate(net, slices: list[SliceSpec], topology: topo.Topology) -> dict[str, float]:
+    """Idle-path jitter per slice: p95 of quick pings minus the path's own round trip."""
+    hosts = {h.IP(): h for h in net.hosts}
+    pings = {
+        s.name: hosts[str(s.src_ip)].popen(
+            ["ping", "-i", "0.1", "-c", str(CALM_PINGS), "-W", "1", str(s.dst_ip)]
+        )
+        for s in slices
+    }
+    return {
+        name: ping_p95_ms(p.communicate()[0].decode(), CALM_PINGS)
+        - topology.rtt_ms(slice_path(next(s for s in slices if s.name == name), topology))
+        for name, p in pings.items()
+    }
+
+
 def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], dict[str, float]]:
     """Returns slice results and the throughput each path's best-effort flood got."""
     hosts = {h.IP(): h for h in net.hosts}
@@ -311,6 +352,8 @@ def run(
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         if net.pingAll(timeout=1) > 0:
             raise RuntimeError("hosts cannot reach each other, see " + str(RYU_LOG))
+        if problem := busy_problem(calibrate(net, slices, topology)):
+            raise MachineBusy(problem)
         console.print(f"measuring {len(slices)} slice(s) for {duration}s under UDP floods...")
         return measure(net, slices, duration)
     finally:
@@ -358,7 +401,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit("needs root (Mininet): use `make verify` or sudo")
 
     slice_file = load_slice_file(args.slices_file)
-    results, flood_mbps = run(args.slices_file, slice_file.slices, args.duration, slice_file.queues)
+    try:
+        results, flood_mbps = run(
+            args.slices_file, slice_file.slices, args.duration, slice_file.queues
+        )
+    except MachineBusy as e:
+        console.print(f"[yellow]NOT MEASURED:[/] {e}")
+        return 2
     print_results(results, flood_mbps)
     return 0 if all(r.passed for r in results) else 1
 

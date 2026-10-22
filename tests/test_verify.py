@@ -88,3 +88,16 @@ def test_qos_command_uses_the_queue_config_when_given():
     queues = {"s": QueueConfig(min_mbps=1.2, max_mbps=1.3)}
     cmd = " ".join(qos_command("s1-eth3", [make_slice(min_bandwidth_mbps=1)], queues))
     assert "other-config:min-rate=1200000 other-config:max-rate=1300000" in cmd
+
+
+def test_calm_machine_passes_the_busy_check():
+    from slicing.verify import busy_problem
+
+    assert busy_problem({"urllc-h1-h2": 0.3, "embb-h5-h6": 1.1}) is None
+
+
+def test_jitter_on_an_idle_path_means_the_machine_is_busy():
+    from slicing.verify import busy_problem
+
+    problem = busy_problem({"urllc-h1-h2": 0.3, "embb-h5-h6": 16.6})
+    assert "too busy" in problem and "16.6 ms" in problem

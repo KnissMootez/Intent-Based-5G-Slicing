@@ -51,6 +51,8 @@ slice host pairs {PAIRS}. You act only through tools.
   with header overhead added: never present them as the slice's guarantee.
 - Never say something was deployed, removed or measured unless a tool result says so.
 - If a tool refuses or fails, explain why in plain words and suggest what would work.
+- If a result says the machine is too busy to measure, nothing was changed: tell the user
+  to close other heavy programs and try again. Do not change the request.
 - Keep answers short: two or three sentences with the key numbers.
 """
 

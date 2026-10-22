@@ -400,7 +400,20 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
             results = []
         else:
             CANDIDATE_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
-            results, flood_mbps = verify.run(CANDIDATE_FILE, candidate.slices, duration, queues)
+            try:
+                results, flood_mbps = verify.run(CANDIDATE_FILE, candidate.slices, duration, queues)
+            except verify.MachineBusy as e:
+                # Not a slice problem: repairing would only chase noise
+                console.print(f"[yellow]NOT MEASURED:[/] {e}")
+                log({"intent": intent, "spec": spec.model_dump(), "outcome": "machine_busy"})
+                return Outcome(
+                    False,
+                    f"not measured, nothing changed: {e}",
+                    spec.name,
+                    explanation,
+                    history,
+                    targets,
+                )
             verify.print_results(results, flood_mbps)
             new = next(r for r in results if r.spec.name == spec.name)
             existing = [r for r in results if r.spec.name != spec.name]

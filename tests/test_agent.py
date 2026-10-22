@@ -180,3 +180,28 @@ def test_capacity_is_counted_per_path():
     totals = guaranteed_by_path(deployed)
     assert set(totals) == {"fast", "slow"}
     assert round(totals["slow"], 1) == 41.8
+
+
+def test_busy_machine_means_no_repair_and_no_deploy(tmp_path, monkeypatch):
+    import slicing.agent as agent_module
+
+    deployed_file = tmp_path / "deployed.json"
+    monkeypatch.setattr(agent_module, "DEPLOYED_FILE", deployed_file)
+    monkeypatch.setattr(agent_module, "CANDIDATE_FILE", tmp_path / "candidate.json")
+    monkeypatch.setattr(agent_module, "LOG_FILE", tmp_path / "log.jsonl")
+    spec = make_slice(max_bandwidth_mbps=None, path="fast")
+    monkeypatch.setattr(agent_module, "parse_intent", lambda *a, **k: (spec, "explained"))
+
+    def busy(*a, **k):
+        raise agent_module.verify.MachineBusy("machine too busy to measure reliably")
+
+    def must_not_repair(*a, **k):
+        raise AssertionError("repair must not run on a busy machine")
+
+    monkeypatch.setattr(agent_module.verify, "run", busy)
+    monkeypatch.setattr(agent_module, "ask_for_repair", must_not_repair)
+
+    outcome = agent_module.run_agent("surgery", 10)
+    assert not outcome.deployed
+    assert "not measured" in outcome.summary
+    assert not deployed_file.exists()
