@@ -313,6 +313,7 @@ class Outcome:
     explanation: str = ""  # the intent model's own account of what it configured
     attempts: list[dict] = field(default_factory=list)  # queue rates in here are internal
     targets: dict | None = None  # what the user asked for: report these, not queue rates
+    spec: dict | None = None  # the final spec (path may have changed during repair)
 
 
 def refuse(intent: str, reason: str) -> Outcome:
@@ -413,6 +414,7 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
                     explanation,
                     history,
                     targets,
+                    spec.model_dump(mode="json"),
                 )
             verify.print_results(results, flood_mbps)
             new = next(r for r in results if r.spec.name == spec.name)
@@ -431,7 +433,15 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
                 summary += f" (replaces {replaces})"
             log({**base, "outcome": "deployed", "replaces": replaces})
             live = confirm_live(spec.name)
-            return Outcome(True, f"{summary}; {live}", spec.name, explanation, history, targets)
+            return Outcome(
+                True,
+                f"{summary}; {live}",
+                spec.name,
+                explanation,
+                history,
+                targets,
+                spec.model_dump(mode="json"),
+            )
         if results and (broken := [r.spec.name for r in existing if not r.passed]):
             console.print(f"[red]would break deployed slice(s):[/] {', '.join(broken)}")
         if attempt == MAX_ATTEMPTS:
@@ -446,7 +456,15 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
             console.print(f"[yellow]AI gave up:[/] {decision.reason}")
             log({**base, "outcome": "gave_up", "reason": decision.reason})
             summary = f"not deployed, gave up: {decision.reason}"
-            return Outcome(False, summary, spec.name, explanation, history, targets)
+            return Outcome(
+                False,
+                summary,
+                spec.name,
+                explanation,
+                history,
+                targets,
+                spec.model_dump(mode="json"),
+            )
         console.print(f"[bold cyan]AI repair:[/] {decision.reason}")
         log({**base, "outcome": "repairing", "reason": decision.reason, "new_path": decision.path})
         queue = decision.queue
@@ -456,7 +474,9 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
 
     console.print(f"[red]NOT DEPLOYED[/]: targets still missed after {MAX_ATTEMPTS} attempts")
     summary = f"not deployed: targets still missed after {MAX_ATTEMPTS} attempts"
-    return Outcome(False, summary, spec.name, explanation, history, targets)
+    return Outcome(
+        False, summary, spec.name, explanation, history, targets, spec.model_dump(mode="json")
+    )
 
 
 def print_deployed() -> None:

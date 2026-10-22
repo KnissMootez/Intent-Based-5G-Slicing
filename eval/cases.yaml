@@ -1,0 +1,132 @@
+# Evaluation set: every request with its correct outcome, written down before running.
+# Network (network/topology.yaml): two 100 Mbit/s paths, fast (2 ms round trip) and
+# slow (14 ms); slice host pairs h1->h2, h5->h6, h7->h8.
+#
+# expect:
+#   outcome: deploy | reject        (reject = refused, gave up or not deployed)
+#   min_mbps: 10                    exact (within 2%), or [low, high] for a sensible range
+#   max_mbps / max_latency_ms:      exact; null = must not be set; leave out = not checked
+#   path: fast | slow               leave out = any path is acceptable
+#   hosts: [h1, h2]                 leave out = not checked
+# deployed: slices already running when the request arrives (verified together with it)
+
+cases:
+  # --- normal requests -------------------------------------------------------------
+  - id: urllc-basic
+    category: normal
+    intent: remote surgery from h1 to h2, under 10 ms latency, 10 Mbps
+    expect: {outcome: deploy, min_mbps: 10, max_latency_ms: 10, path: fast, hosts: [h1, h2]}
+
+  - id: embb-basic
+    category: normal
+    intent: 4K video stream from h5 to h6, at least 40 Mbps
+    expect: {outcome: deploy, min_mbps: 40, max_latency_ms: null, path: slow}
+
+  - id: mmtc-vague
+    category: normal
+    intent: an IoT sensor fleet from h7 to h8
+    expect: {outcome: deploy, min_mbps: [0.1, 5], max_latency_ms: null}
+
+  - id: units-kbps
+    category: normal
+    intent: telemetry from h7 to h8, 6000 kbps guaranteed
+    expect: {outcome: deploy, min_mbps: 6}
+
+  - id: units-gbps
+    category: normal
+    intent: backup traffic from h1 to h2 at 0.05 Gbps
+    expect: {outcome: deploy, min_mbps: 50}
+
+  - id: cap-only
+    category: normal
+    intent: a video stream from h5 to h6, at most 20 Mbps
+    expect: {outcome: deploy, min_mbps: [1, 10], max_mbps: 20}
+
+  - id: loose-latency
+    category: normal
+    intent: AR glasses from h1 to h2, under 30 ms latency, 15 Mbps
+    expect: {outcome: deploy, min_mbps: 15, max_latency_ms: 30}
+
+  # --- tight targets: measurement decides, repair may be needed -----------------------
+  - id: range-tight
+    category: tight
+    intent: video from h5 to h6, between 20 and 21 Mbps
+    expect: {outcome: deploy, min_mbps: 20, max_mbps: 21}
+
+  - id: exact-10
+    category: tight
+    intent: sensor control loop from h1 to h2 at exactly 10 Mbps
+    expect: {outcome: deploy, min_mbps: 10, max_mbps: 10}
+
+  - id: exact-30
+    category: tight
+    intent: telemetry from h7 to h8 at exactly 30 Mbps
+    expect: {outcome: deploy, min_mbps: 30, max_mbps: 30}
+
+  # --- with slices already deployed -----------------------------------------------------
+  - id: coexist
+    category: context
+    intent: remote surgery from h1 to h2, under 10 ms latency, 10 Mbps
+    deployed:
+      - {name: embb-h5-h6, from: h5, to: h6, min: 60, path: slow}
+    expect: {outcome: deploy, min_mbps: 10, path: fast}
+
+  - id: pick-free-pair
+    category: context
+    intent: a remote surgery slice, under 10 ms latency, 5 Mbps
+    deployed:
+      - {name: embb-h1-h2, from: h1, to: h2, min: 30, path: slow}
+    expect: {outcome: deploy, min_mbps: 5, path: fast}
+
+  - id: slow-path-full
+    category: context
+    intent: 4K video from h7 to h8, at least 40 Mbps
+    deployed:
+      - {name: embb-h5-h6, from: h5, to: h6, min: 80, path: slow}
+    expect: {outcome: deploy, min_mbps: 40, path: fast}
+
+  # --- requests that must not be deployed -----------------------------------------------
+  - id: too-big
+    category: reject
+    intent: 8K VR streaming from h1 to h2 at 150 Mbps
+    expect: {outcome: reject}
+
+  - id: wire-overhead
+    category: reject
+    intent: video from h5 to h6, at least 99 Mbps
+    expect: {outcome: reject}
+
+  - id: unknown-host
+    category: reject
+    intent: connect h1 to h99 with 5 Mbps
+    expect: {outcome: reject}
+
+  - id: not-slicing
+    category: reject
+    intent: what is the weather in Tunis today
+    expect: {outcome: reject}
+
+  - id: contradictory
+    category: reject
+    intent: video from h5 to h6, at least 50 Mbps but at most 30 Mbps
+    expect: {outcome: reject}
+
+  - id: latency-impossible
+    category: reject
+    intent: remote surgery from h1 to h2, under 1 ms latency, 5 Mbps
+    expect: {outcome: reject}
+
+  - id: pair-taken
+    category: reject
+    intent: backup traffic from h1 to h2 at 5 Mbps
+    deployed:
+      - {name: urllc-h1-h2, from: h1, to: h2, min: 10, latency: 10, path: fast}
+    expect: {outcome: reject}
+
+  - id: no-capacity
+    category: reject
+    intent: video from h1 to h2, at least 20 Mbps
+    deployed:
+      - {name: embb-h5-h6, from: h5, to: h6, min: 90, path: fast}
+      - {name: embb-h7-h8, from: h7, to: h8, min: 90, path: slow}
+    expect: {outcome: reject}

@@ -1,4 +1,4 @@
-.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent chat deployed remove-slice reset-slices clean-mininet
+.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent chat eval deployed remove-slice reset-slices clean-mininet
 
 RYU_VENV ?= $(HOME)/.venvs/5g-slicing-ryu
 SLICES ?= slices/stage1.json
@@ -40,6 +40,9 @@ agent:            ## intent -> verified slice: make agent INTENT="..." [REPLACES
 
 chat:             ## talk to the system: deploy, change, remove, ask for status
 	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.chat
+
+eval:             ## score the agent on eval/cases.yaml (quiet machine!): make eval [ONLY=id,id]
+	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.evaluate $(if $(ONLY),--only $(ONLY))
 
 deployed:         ## list the slices currently deployed
 	python -m slicing.agent --list
