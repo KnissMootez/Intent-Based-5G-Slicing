@@ -44,6 +44,3 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
-markers = [
-    "integration: needs root, Mininet and Open vSwitch (run with sudo)",
-]

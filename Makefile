@@ -16,8 +16,8 @@ format:
 test:             ## unit tests (no root needed)
 	pytest -m "not integration"
 
-test-integration: ## Mininet tests (needs sudo)
-	sudo env "PATH=$$PATH" pytest -m integration
+test-integration: ## real traffic in the network image (Docker; also runs in CI)
+	bash scripts/test-network.sh
 
 controller:       ## start the slicing controller (Ryu, OpenFlow 1.3)
 	$(RYU_VENV)/bin/ryu-manager --ofp-tcp-listen-port 6653 controller/slicing_controller.py

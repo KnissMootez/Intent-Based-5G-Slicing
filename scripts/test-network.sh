@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Real-network test: builds the network image and measures real traffic in it.
+# No LLM involved, so its answers and outages cannot affect the result.
+#   slices/ci/must-pass.json   every target must be met
+#   slices/ci/must-fail.json   must be reported as failing: proves the verifier can say no
+set -uo pipefail
+
+IMAGE=slicing-network-test
+MAX_TRIES=3  # exit code 2 = machine too busy to measure, which says nothing about the code
+
+docker build -q -t "$IMAGE" -f docker/network.Dockerfile . >/dev/null || exit 1
+
+# Prints the verifier's output; returns its exit code (0 pass, 1 fail, 2 too busy)
+verify() {
+  local code
+  for try in $(seq "$MAX_TRIES"); do
+    docker run --rm --privileged -v /lib/modules:/lib/modules:ro \
+      -v "$PWD/slices/ci:/app/slices/ci:ro" "$IMAGE" \
+      python -m slicing.verify "$1" --duration 5
+    code=$?
+    [ "$code" -ne 2 ] && return "$code"
+    echo "machine too busy (try $try of $MAX_TRIES), waiting 20 s"
+    sleep 20
+  done
+  return 2
+}
+
+echo "=== must pass ==="
+verify slices/ci/must-pass.json
+pass_code=$?
+
+echo "=== must fail ==="
+verify slices/ci/must-fail.json
+fail_code=$?
+
+echo "=== result ==="
+status=0
+case "$pass_code" in
+  0) echo "ok: deployable slices met every target" ;;
+  2) echo "ERROR: machine too busy, slices were never measured"; status=1 ;;
+  *) echo "FAILED: slices missed their targets (exit $pass_code)"; status=1 ;;
+esac
+case "$fail_code" in
+  1) echo "ok: the verifier rejected an impossible target" ;;
+  0) echo "FAILED: the verifier passed an impossible target"; status=1 ;;
+  2) echo "ERROR: machine too busy, impossible target was never measured"; status=1 ;;
+  *) echo "FAILED: the verifier crashed (exit $fail_code)"; status=1 ;;
+esac
+exit "$status"

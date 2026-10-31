@@ -1,0 +1,13 @@
+{
+  "slices": [
+    {
+      "name": "impossible-latency",
+      "src_ip": "10.0.0.1",
+      "dst_ip": "10.0.0.2",
+      "queue_id": 1,
+      "min_bandwidth_mbps": 5,
+      "max_latency_ms": 1,
+      "path": "fast"
+    }
+  ]
+}

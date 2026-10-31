@@ -24,3 +24,20 @@ jobs:
 
       - name: Unit tests
         run: uv run pytest -m "not integration"
+
+  # Real traffic through the real network image, on every push
+  network:
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Load the Open vSwitch kernel module
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+          sudo modprobe openvswitch
+
+      - name: Measure real slices
+        run: bash scripts/test-network.sh
