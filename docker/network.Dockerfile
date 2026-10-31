@@ -27,6 +27,7 @@ COPY network/ network/
 COPY slicing/ slicing/
 COPY eval/ eval/
 COPY docker/network-entrypoint.sh /usr/local/bin/network-entrypoint
+RUN chmod +x /usr/local/bin/network-entrypoint  # git on Windows may not keep the mode
 
 EXPOSE 8000 8001
 ENTRYPOINT ["network-entrypoint"]

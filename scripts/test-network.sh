@@ -38,12 +38,13 @@ status=0
 case "$pass_code" in
   0) echo "ok: deployable slices met every target" ;;
   2) echo "ERROR: machine too busy, slices were never measured"; status=1 ;;
-  *) echo "FAILED: slices missed their targets (exit $pass_code)"; status=1 ;;
+  1) echo "FAILED: slices missed their targets"; status=1 ;;
+  *) echo "ERROR: the test could not run (exit $pass_code), nothing was measured"; status=1 ;;
 esac
 case "$fail_code" in
   1) echo "ok: the verifier rejected an impossible target" ;;
   0) echo "FAILED: the verifier passed an impossible target"; status=1 ;;
   2) echo "ERROR: machine too busy, impossible target was never measured"; status=1 ;;
-  *) echo "FAILED: the verifier crashed (exit $fail_code)"; status=1 ;;
+  *) echo "ERROR: the test could not run (exit $fail_code), nothing was measured"; status=1 ;;
 esac
 exit "$status"
