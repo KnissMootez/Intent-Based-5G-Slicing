@@ -100,6 +100,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: admin  # local demo only; log in as admin to edit
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/slicing.json
       GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SECURITY_ALLOW_EMBEDDING: "true"  # shown next to the chat on the web page
     volumes:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro

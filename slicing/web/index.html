@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intent-based slicing</title>
+<style>
+  :root {
+    --bg: #111217; --panel: #181b1f; --line: #2c3036; --text: #d8d9da; --dim: #8e9196;
+    --accent: #6e9fff; --you: #1f3a66; --warn: #f2cc0c; --bad: #f2495c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, sans-serif; }
+  #chat { width: 460px; min-width: 340px; display: flex; flex-direction: column;
+          border-right: 1px solid var(--line); }
+  header { padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  header small { display: block; font-weight: 400; color: var(--dim); }
+  #log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { padding: 8px 12px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .you { align-self: flex-end; background: var(--you); max-width: 85%; }
+  .agent { background: var(--panel); }
+  .error { background: var(--panel); color: var(--bad); }
+  details { background: var(--panel); border-radius: 8px; padding: 6px 12px; color: var(--dim); }
+  summary { cursor: pointer; }
+  details pre { margin: 8px 0 2px; font: 11px/1.35 ui-monospace, monospace; overflow-x: auto; }
+  .confirm { background: var(--panel); border: 1px solid var(--warn); }
+  .confirm button { margin: 8px 8px 0 0; }
+  form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
+  input { flex: 1; min-width: 0; padding: 10px; color: var(--text); background: var(--panel);
+          border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  button { padding: 8px 14px; color: #fff; background: #3d71d9; border: 0; border-radius: 6px;
+           font: inherit; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.no { background: #3a3f46; }
+  iframe { flex: 1; min-width: 0; border: 0; background: var(--bg); }
+  @media (max-width: 900px) {
+    body { flex-direction: column; height: auto; min-height: 100vh; }
+    #chat { width: 100%; height: 75vh; border-right: 0; }
+    iframe { height: 75vh; flex: none; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<section id="chat">
+  <header>Intent-based slicing
+    <small>5G-style slices on an emulated SDN transport network</small></header>
+  <div id="log" aria-live="polite">
+    <div class="msg agent">Ask for a slice, a change or a removal, or ask how the network is doing. Example: remote surgery from h1 to h2, under 10 ms latency, 10 Mbps</div>
+  </div>
+  <form id="form">
+    <input id="text" aria-label="Your request" placeholder="What do you need?" autocomplete="off" autofocus>
+    <button id="send">Send</button>
+  </form>
+</section>
+<iframe title="Live network dashboard"
+        src="http://localhost:3000/d/slicing-live?kiosk&refresh=5s&theme=dark"></iframe>
+<script>
+const log = document.getElementById("log");
+const form = document.getElementById("form");
+const text = document.getElementById("text");
+const send = document.getElementById("send");
+
+function add(el) {
+  log.append(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function message(kind, content) {
+  const el = document.createElement("div");
+  el.className = "msg " + kind;
+  // The model's **bold** becomes <strong>; text nodes keep its output from running as HTML
+  content.split("**").forEach((part, i) => {
+    if (i % 2) el.append(Object.assign(document.createElement("strong"), { textContent: part }));
+    else el.append(part);
+  });
+  return add(el);
+}
+
+function progressBox() {
+  const box = document.createElement("details");
+  box.innerHTML = "<summary>Working…</summary><pre></pre>";
+  return add(box);
+}
+
+function askConfirm(question) {
+  const el = message("confirm", question + "\n");
+  for (const [label, yes] of [["Yes", true], ["No", false]]) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    if (!yes) b.className = "no";
+    b.onclick = async () => {
+      el.querySelectorAll("button").forEach(x => x.disabled = true);
+      await fetch("/chat/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ yes }),
+      });
+    };
+    el.append(b);
+  }
+}
+
+form.onsubmit = async (event) => {
+  event.preventDefault();
+  const content = text.value.trim();
+  if (!content) return;
+  text.value = "";
+  send.disabled = true;
+  message("you", content);
+  const box = progressBox();
+  const pre = box.querySelector("pre");
+  const summary = box.querySelector("summary");
+  try {
+    const response = await fetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: content }),
+    });
+    if (!response.ok) throw new Error((await response.json()).detail || response.statusText);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.type === "progress") {
+          pre.textContent += event.text + "\n";
+          summary.textContent = "Working… " + event.text.slice(0, 60);
+          log.scrollTop = log.scrollHeight;
+        } else if (event.type === "confirm") {
+          askConfirm(event.question);
+        } else if (event.type === "answer") {
+          message("agent", event.text);
+        } else if (event.type === "error") {
+          message("error", event.text);
+        }
+      }
+    }
+  } catch (error) {
+    message("error", "Request failed: " + error.message);
+  }
+  summary.textContent = pre.textContent ? "Show details" : "No network steps";
+  send.disabled = false;
+  text.focus();
+};
+</script>
+</body>
+</html>

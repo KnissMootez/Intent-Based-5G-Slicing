@@ -46,7 +46,7 @@ eval:             ## score the agent on eval/cases.yaml (quiet machine!): make e
 
 up:               ## the whole stack in containers; Grafana on http://localhost:3000
 	docker compose up -d --build
-	@echo "Grafana: http://localhost:3000   API: http://localhost:8090/docs   chat: make docker-chat"
+	@echo "Web chat: http://localhost:8090   Grafana: http://localhost:3000   API docs: http://localhost:8090/docs"
 
 down:             ## stop the stack
 	docker compose down
