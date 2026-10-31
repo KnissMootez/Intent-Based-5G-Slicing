@@ -35,9 +35,13 @@ jobs:
 
       - name: Load the Open vSwitch kernel module
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
-          sudo modprobe openvswitch
+          # Part of the kernel on some runner images, a separate package on others
+          if ! sudo modprobe openvswitch; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+            sudo modprobe openvswitch
+          fi
+          lsmod | grep openvswitch
 
       - name: Measure real slices
         run: bash scripts/test-network.sh
