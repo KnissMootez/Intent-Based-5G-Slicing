@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEPLOYED_FILE = ROOT / "slices" / "deployed.json"  # what is live on the network
 CANDIDATE_FILE = ROOT / "slices" / "agent.json"  # deployed slices + the one being tried
 LOG_FILE = ROOT / "runs" / "agent-log.jsonl"
-LIVE_API = "http://127.0.0.1:8080/slices"  # controller of the live network (make live)
+# Controller of the live network
+LIVE_API = os.environ.get("LIVE_API", "http://127.0.0.1:8080/slices")
 MAX_ATTEMPTS = 3
 
 console = Console()

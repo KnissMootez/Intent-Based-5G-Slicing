@@ -1,0 +1,82 @@
+# The whole stack with one command:
+#
+#   make up             # Grafana on http://localhost:3000
+#   make docker-chat    # talk to the system
+#   make down
+name: slicing
+
+services:
+  # One-shot: turns network/topology.yaml into the controller's route file
+  topology:
+    build: &network-build
+      context: .
+      dockerfile: docker/network.Dockerfile
+    image: slicing-network
+    entrypoint: []
+    command: ["python", "-c", "from slicing.topology import write_controller_config as w; w()"]
+    volumes:
+      - ./runs:/app/runs
+
+  controller:
+    build:
+      context: .
+      dockerfile: docker/controller.Dockerfile
+    image: slicing-controller
+    depends_on:
+      topology:
+        condition: service_completed_successfully
+    environment:
+      TOPOLOGY_FILE: /app/runs/controller-topology.json
+    volumes:
+      - ./runs:/app/runs:ro
+    restart: unless-stopped
+
+  # Privileged: it creates switches and network namespaces. Uses the host's kernel
+  # (the openvswitch module), so it runs on Linux or WSL2, not on plain Windows.
+  network:
+    build: *network-build
+    image: slicing-network
+    privileged: true
+    depends_on: [controller]
+    stop_signal: SIGINT  # lets the live network shut down cleanly
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CONTROLLER_HOST: controller
+      LIVE_API: http://controller:8080/slices
+      LINK_MBPS: ${LINK_MBPS:-100}
+    volumes:
+      - /lib/modules:/lib/modules:ro
+      - ./slices:/app/slices
+      - ./runs:/app/runs
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    depends_on: [network]
+    volumes:
+      - ./monitoring/prometheus.compose.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    depends_on: [prometheus]
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: admin  # local demo only; log in as admin to edit
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/slicing.json
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    restart: unless-stopped

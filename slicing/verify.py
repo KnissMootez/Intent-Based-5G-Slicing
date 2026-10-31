@@ -177,11 +177,11 @@ def ping_p95_ms(ping_output: str, sent: int) -> float:
 # ------------------------------------------------------------- network parts
 
 
-def wait_for_port(port: int, log: Path, timeout: float = 10) -> None:
+def wait_for_port(port: int, log: Path, timeout: float = 10, host: str = "127.0.0.1") -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         with socket.socket() as s:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
+            if s.connect_ex((host, port)) == 0:
                 return
         time.sleep(0.2)
     raise RuntimeError(f"controller did not open port {port}, see {log}")

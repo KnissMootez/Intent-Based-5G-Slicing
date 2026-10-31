@@ -4,7 +4,7 @@ datasources:
     uid: prometheus
     type: prometheus
     access: proxy
-    url: http://localhost:9090
+    url: $PROMETHEUS_URL
     isDefault: true
     jsonData:
       timeInterval: 2s

@@ -15,6 +15,7 @@ runs the whole time, so the table shows each slice holding its target under load
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -44,6 +45,7 @@ from slicing.verify import (
     qos_commands,
     slice_path,
     start_controller,
+    wait_for_port,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +55,10 @@ STATUS_FILE = ROOT / "runs" / "live-status.json"  # current state, for tools and
 LIVE_PREFIX = ""  # live nodes are s1, h1, ...; the test copy uses ts1, th1, ...
 OF_PORT = 6653
 WSAPI_PORT = 8080
-API = f"http://127.0.0.1:{WSAPI_PORT}"
+# Set in Docker Compose, where the controller is its own container; otherwise
+# the live network starts its own controller on this machine
+CONTROLLER_HOST = os.environ.get("CONTROLLER_HOST")
+API = f"http://{CONTROLLER_HOST or '127.0.0.1'}:{WSAPI_PORT}"
 RYU_LOG = Path("/tmp/live-ryu.log")
 TICK_S = 2
 SMOOTHING = 3  # rate shown = average of the last N ticks
@@ -172,11 +177,17 @@ class LiveNetwork:
         setLogLevel("warning")
         clean_network(LIVE_PREFIX, OF_PORT)
         self.topology = topo.load()
-        self.controller = start_controller(None, OF_PORT, WSAPI_PORT, RYU_LOG)
+        self.controller = None
+        if CONTROLLER_HOST:
+            wait_for_port(OF_PORT, RYU_LOG, host=CONTROLLER_HOST, timeout=60)
+            controller_ip = socket.gethostbyname(CONTROLLER_HOST)
+        else:
+            self.controller = start_controller(None, OF_PORT, WSAPI_PORT, RYU_LOG)
+            controller_ip = "127.0.0.1"
         self.net = Mininet(
             topo=FileTopo(topology=self.topology, prefix=LIVE_PREFIX), controller=None
         )
-        self.net.addController("c0", controller=RemoteController, ip="127.0.0.1", port=OF_PORT)
+        self.net.addController("c0", controller=RemoteController, ip=controller_ip, port=OF_PORT)
         self.net.start()
         self.net.waitConnected(timeout=10)
         for cmd in self.topology.delay_commands(LIVE_PREFIX):
@@ -392,7 +403,8 @@ class LiveNetwork:
         for p in self.flood:
             p.kill()
         self.net.stop()
-        self.controller.terminate()
+        if self.controller:
+            self.controller.terminate()
 
 
 def main() -> int:

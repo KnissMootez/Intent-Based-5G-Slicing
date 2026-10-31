@@ -24,6 +24,7 @@ services:
     network_mode: host
     depends_on: [prometheus]
     environment:
+      PROMETHEUS_URL: http://localhost:9090
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
       GF_SECURITY_ADMIN_PASSWORD: admin  # local demo only; log in as admin to edit

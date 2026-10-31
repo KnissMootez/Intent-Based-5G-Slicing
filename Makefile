@@ -1,4 +1,4 @@
-.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent chat eval deployed remove-slice reset-slices clean-mininet
+.PHONY: setup lint format test test-integration controller verify live monitoring monitoring-down agent chat eval up down docker-chat deployed remove-slice reset-slices clean-mininet
 
 RYU_VENV ?= $(HOME)/.venvs/5g-slicing-ryu
 SLICES ?= slices/stage1.json
@@ -43,6 +43,16 @@ chat:             ## talk to the system: deploy, change, remove, ask for status
 
 eval:             ## score the agent on eval/cases.yaml (quiet machine!): make eval [ONLY=id,id]
 	sudo env "PATH=$$PATH" RYU_VENV=$(RYU_VENV) LINK_MBPS=$(LINK_MBPS) python -m slicing.evaluate $(if $(ONLY),--only $(ONLY))
+
+up:               ## the whole stack in containers; Grafana on http://localhost:3000
+	docker compose up -d --build
+	@echo "Grafana: http://localhost:3000   chat: make docker-chat"
+
+down:             ## stop the stack
+	docker compose down
+
+docker-chat:      ## talk to the system running in containers
+	docker compose exec network python -m slicing.chat
 
 deployed:         ## list the slices currently deployed
 	python -m slicing.agent --list
