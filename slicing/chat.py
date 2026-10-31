@@ -9,7 +9,6 @@ code, before anything is removed.
 """
 
 import json
-import os
 import sys
 import time
 from dataclasses import asdict
@@ -230,7 +229,7 @@ class ChatAgent:
 
 
 def main() -> int:
-    if os.geteuid() != 0:
+    if agent.needs_root():
         sys.exit("needs root (deploying runs Mininet): use `make chat`")
     load_dotenv(agent.ROOT / ".env")
     chat = ChatAgent()

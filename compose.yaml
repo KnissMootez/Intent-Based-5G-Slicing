@@ -13,9 +13,16 @@ services:
       dockerfile: docker/network.Dockerfile
     image: slicing-network
     entrypoint: []
-    command: ["python", "-c", "from slicing.topology import write_controller_config as w; w()"]
+    # Also lets the unprivileged agent container write to the shared folders
+    command:
+      - sh
+      - -c
+      - >-
+        python -c "from slicing.topology import write_controller_config as w; w()"
+        && chmod -R a+rwX runs slices
     volumes:
       - ./runs:/app/runs
+      - ./slices:/app/slices
 
   controller:
     build:
@@ -39,17 +46,36 @@ services:
     privileged: true
     depends_on: [controller]
     stop_signal: SIGINT  # lets the live network shut down cleanly
-    env_file:
-      - path: .env
-        required: false
     environment:
       CONTROLLER_HOST: controller
-      LIVE_API: http://controller:8080/slices
       LINK_MBPS: ${LINK_MBPS:-100}
     volumes:
       - /lib/modules:/lib/modules:ro
       - ./slices:/app/slices
       - ./runs:/app/runs
+    restart: unless-stopped
+
+  # Talks to the LLM and holds its key, so it gets no privileges at all
+  agent:
+    build:
+      context: .
+      dockerfile: docker/agent.Dockerfile
+    image: slicing-agent
+    depends_on: [network]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      VERIFIER_URL: http://network:8001
+      LIVE_API: http://controller:8080/slices
+      LINK_MBPS: ${LINK_MBPS:-100}
+    volumes:
+      - ./slices:/app/slices
+      - ./runs:/app/runs
+    ports:
+      - "127.0.0.1:8090:8090"  # no login: never publish this beyond this machine
     restart: unless-stopped
 
   prometheus:

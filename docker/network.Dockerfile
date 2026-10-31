@@ -1,6 +1,6 @@
-# The emulated network: Open vSwitch, Mininet and the live network. The agent runs
-# here too, because its test copy needs Mininet; that copy gets its own throwaway
-# Ryu controller, hence the second Python environment. Must run privileged.
+# The emulated network: Open vSwitch, Mininet, the live network, and the internal
+# API that runs the agent's test copies. Each test copy gets its own throwaway Ryu
+# controller, hence the second Python environment. Must run privileged.
 FROM ubuntu:24.04
 
 RUN apt-get update -qq \
@@ -28,6 +28,6 @@ COPY slicing/ slicing/
 COPY eval/ eval/
 COPY docker/network-entrypoint.sh /usr/local/bin/network-entrypoint
 
-EXPOSE 8000
+EXPOSE 8000 8001
 ENTRYPOINT ["network-entrypoint"]
 CMD ["python", "-m", "slicing.live"]

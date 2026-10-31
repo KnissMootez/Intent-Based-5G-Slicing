@@ -361,6 +361,14 @@ def run(
         controller.terminate()
 
 
+def result_json(results: list[Result], flood_mbps: dict[str, float]) -> str:
+    rows = [
+        {"name": r.spec.name, "measured_mbps": r.measured_mbps, "latency_ms": r.latency_ms}
+        for r in results
+    ]
+    return json.dumps({"results": rows, "flood_mbps": flood_mbps})
+
+
 def _verdict(ok: bool) -> str:
     return "[green]PASS[/]" if ok else "[red]FAIL[/]"
 
@@ -395,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("slices_file", type=Path)
     parser.add_argument("--duration", type=int, default=10, help="seconds per measurement")
+    parser.add_argument("--json-out", type=Path, help="also write the result here")
     args = parser.parse_args(argv)
 
     if os.geteuid() != 0:
@@ -407,8 +416,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     except MachineBusy as e:
         console.print(f"[yellow]NOT MEASURED:[/] {e}")
+        if args.json_out:
+            args.json_out.write_text(json.dumps({"busy": str(e)}))
         return 2
     print_results(results, flood_mbps)
+    if args.json_out:
+        args.json_out.write_text(result_json(results, flood_mbps))
     return 0 if all(r.passed for r in results) else 1
 
 

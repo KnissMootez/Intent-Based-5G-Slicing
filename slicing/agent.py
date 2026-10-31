@@ -13,10 +13,12 @@ every proposal, and every attempt is appended to runs/agent-log.jsonl.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +29,7 @@ from dotenv import load_dotenv
 from pydantic import ValidationError
 from rich.console import Console
 
-from slicing import llm, verify
+from slicing import llm, remote, verify
 from slicing import topology as topo
 from slicing.config import LINK_MBPS, WIRE_OVERHEAD, default_queue, guaranteed_total
 from slicing.intent import Refusal, parse_intent
@@ -331,7 +333,31 @@ def without(deployed: SliceFile, name: str) -> SliceFile:
     )
 
 
+@contextmanager
+def deployed_lock():
+    """One change to the deployed set at a time, across the chat and the API."""
+    with DEPLOYED_FILE.with_suffix(".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def run_verification(slices_file, slices, duration, queues):
+    """Measure here, or in the network container when the agent runs in its own."""
+    if os.environ.get("VERIFIER_URL"):
+        return remote.run(slices_file, slices, duration, queues)
+    return verify.run(slices_file, slices, duration, queues)
+
+
+def needs_root() -> bool:
+    return not os.environ.get("VERIFIER_URL") and os.geteuid() != 0
+
+
 def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcome:
+    with deployed_lock():
+        return _run_agent(intent, duration, replaces)
+
+
+def _run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcome:
     """Deploy a new slice, or with `replaces`, change an existing one make-before-break:
     the new version is verified in place of the old one, and the old one keeps running
     untouched unless the new version passes."""
@@ -403,7 +429,9 @@ def run_agent(intent: str, duration: int, replaces: str | None = None) -> Outcom
         else:
             CANDIDATE_FILE.write_text(candidate.model_dump_json(indent=2) + "\n")
             try:
-                results, flood_mbps = verify.run(CANDIDATE_FILE, candidate.slices, duration, queues)
+                results, flood_mbps = run_verification(
+                    CANDIDATE_FILE, candidate.slices, duration, queues
+                )
             except verify.MachineBusy as e:
                 # Not a slice problem: repairing would only chase noise
                 console.print(f"[yellow]NOT MEASURED:[/] {e}")
@@ -517,6 +545,11 @@ def confirm_live(name: str, timeout: float = 15) -> str:
 
 
 def remove_slice(name: str) -> bool:
+    with deployed_lock():
+        return _remove_slice(name)
+
+
+def _remove_slice(name: str) -> bool:
     deployed = load_deployed()
     if name not in {s.name for s in deployed.slices}:
         console.print(f"no deployed slice named {name}")
@@ -550,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.intent:
         parser.error("give an intent, or --list / --remove / --reset")
-    if os.geteuid() != 0:
+    if needs_root():
         sys.exit("needs root (Mininet): use `make agent INTENT=...`")
     load_dotenv(ROOT / ".env")
     return 0 if run_agent(args.intent, args.duration, args.replaces).deployed else 1

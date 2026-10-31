@@ -46,13 +46,13 @@ eval:             ## score the agent on eval/cases.yaml (quiet machine!): make e
 
 up:               ## the whole stack in containers; Grafana on http://localhost:3000
 	docker compose up -d --build
-	@echo "Grafana: http://localhost:3000   chat: make docker-chat"
+	@echo "Grafana: http://localhost:3000   API: http://localhost:8090/docs   chat: make docker-chat"
 
 down:             ## stop the stack
 	docker compose down
 
 docker-chat:      ## talk to the system running in containers
-	docker compose exec network python -m slicing.chat
+	docker compose exec agent python -m slicing.chat
 
 deployed:         ## list the slices currently deployed
 	python -m slicing.agent --list
