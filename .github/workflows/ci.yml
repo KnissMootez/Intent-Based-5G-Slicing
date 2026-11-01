@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
+    branches: ["**"]  # tags go through the release workflow, which calls this one
   pull_request:
+  workflow_call:
 
 jobs:
   lint-and-test:
