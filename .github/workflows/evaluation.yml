@@ -1,0 +1,66 @@
+name: Evaluation
+
+# Scores the agent on eval/cases.yaml, with and without the repair loop, on a clean
+# machine. Manual: it takes a while and uses LLM calls.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Comma-separated case ids (empty = all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      LLM_BASE_URL: https://integrate.api.nvidia.com/v1
+      LLM_MODEL: nvidia/nemotron-3.5-super-vl-120b-a12b
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Load the Open vSwitch kernel module
+        run: |
+          if ! sudo modprobe openvswitch; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+            sudo modprobe openvswitch
+          fi
+
+      - name: Build the network image
+        run: docker build -q -t slicing-network -f docker/network.Dockerfile .
+
+      - name: Run the evaluation
+        run: |
+          mkdir -p results runs
+          docker run --rm --privileged \
+            -e LLM_API_KEY -e LLM_BASE_URL -e LLM_MODEL -e COLUMNS=120 \
+            -v /lib/modules:/lib/modules:ro \
+            -v "$PWD/results:/app/results" -v "$PWD/runs:/app/runs" \
+            slicing-network \
+            python -m slicing.evaluate ${ONLY:+--only "$ONLY"}
+
+      - name: Show the results on the run page
+        if: always()
+        run: |
+          if [ -f results/eval-latest.md ]; then
+            cat results/eval-latest.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No report was written." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-results
+          path: |
+            results/eval-latest.md
+            runs/eval/results-*.json
+          if-no-files-found: warn

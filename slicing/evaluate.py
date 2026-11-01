@@ -153,6 +153,11 @@ def summarise(results: list[CaseResult]) -> list[dict]:
     return rows
 
 
+def exit_code(results: list[CaseResult]) -> int:
+    """A low score is a valid result. Unscored cases are not: the number is incomplete."""
+    return 1 if any(r.error for r in results) else 0
+
+
 # --------------------------------------------------------------------- running
 
 
@@ -287,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(result)
     print_summary(results)
     console.print(f"report: {write_report(results, started)}")
-    return 0
+    return exit_code(results)
 
 
 if __name__ == "__main__":

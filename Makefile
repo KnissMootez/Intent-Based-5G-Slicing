@@ -14,7 +14,7 @@ format:
 	ruff check --fix . && ruff format .
 
 test:             ## unit tests (no root needed)
-	pytest -m "not integration"
+	pytest
 
 test-integration: ## real traffic in the network image (Docker; also runs in CI)
 	bash scripts/test-network.sh

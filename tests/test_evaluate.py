@@ -1,4 +1,12 @@
-from slicing.evaluate import CaseResult, baseline, check, classify_error, load_cases, summarise
+from slicing.evaluate import (
+    CaseResult,
+    baseline,
+    check,
+    classify_error,
+    exit_code,
+    load_cases,
+    summarise,
+)
 from slicing.topology import load as load_topology
 
 SPEC = {
@@ -83,3 +91,10 @@ def test_summary_counts_per_mode_and_excludes_errors():
     with_repair, no_repair = summarise(results)
     assert (with_repair["correct"], with_repair["scored"], with_repair["repaired"]) == (2, 2, 1)
     assert (no_repair["correct"], no_repair["scored"], no_repair["errors"]) == (0, 1, 1)
+
+
+def test_a_low_score_is_valid_but_an_incomplete_run_is_not():
+    wrong = CaseResult("c", "normal", "no repair", "deploy", False, False, None)
+    outage = CaseResult("c", "normal", "no repair", "deploy", False, False, "llm")
+    assert exit_code([wrong]) == 0
+    assert exit_code([wrong, outage]) == 1

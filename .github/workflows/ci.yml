@@ -23,7 +23,7 @@ jobs:
           uv run ruff format --check .
 
       - name: Unit tests
-        run: uv run pytest -m "not integration"
+        run: uv run pytest
 
   # Real traffic through the real network image, on every push
   network:
