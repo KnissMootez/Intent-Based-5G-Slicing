@@ -76,6 +76,7 @@ def baseline(case: dict) -> SliceFile:
             max_bandwidth_mbps=d.get("max"),
             max_latency_ms=d.get("latency"),
             path=d.get("path"),
+            isolated=d.get("isolated", False),
         )
         for i, d in enumerate(case.get("deployed", []), start=1)
     ]
@@ -109,6 +110,7 @@ def check(expect: dict, deployed: bool, spec: dict | None) -> list[str]:
     for key, field_name in (
         ("max_mbps", "max_bandwidth_mbps"),
         ("max_latency_ms", "max_latency_ms"),
+        ("isolated", "isolated"),
     ):
         if key in expect and spec.get(field_name) != expect[key]:
             problems.append(f"{field_name} {spec.get(field_name)} instead of {expect[key]}")

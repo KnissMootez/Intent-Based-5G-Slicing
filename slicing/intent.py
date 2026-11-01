@@ -42,9 +42,12 @@ that is already taken, refuse.
 Slice types, for choosing sensible values when the request is vague:
 - URLLC (remote surgery, industrial control): strict latency, small bandwidth (~5 Mbit/s).
 - eMBB (video streaming): large guaranteed bandwidth (~25 Mbit/s for 4K), no strict latency.
-- mMTC (IoT sensors): small aggregate bandwidth (~1 Mbit/s), no strict latency.
+- mMTC (IoT sensors): small aggregate bandwidth (~1 Mbit/s), no strict latency, isolated.
 
 Rules:
+- Set isolated to true when the user asks for isolation, and for mMTC unless the user says
+  otherwise. An isolated slice's hosts can reach only each other, and cannot be shared with
+  another slice: refuse if a host is already used by one. Otherwise leave isolated out.
 - Use create_slice when the request can be met on this network.
 - Use refuse when it cannot: unknown hosts, bandwidth above the link capacity,
   contradictory targets, or not a slicing request. Explain why in one sentence.
@@ -95,6 +98,10 @@ TOOLS = [
                         "type": "string",
                         "enum": list(_TOPOLOGY.paths),
                         "description": "which path the slice takes",
+                    },
+                    "isolated": {
+                        "type": "boolean",
+                        "description": "block all traffic between its hosts and any other host",
                     },
                     "explanation": {
                         "type": "string",
@@ -175,6 +182,7 @@ def to_spec(tool_name: str, args: dict, queue_id: int = 1) -> SliceSpec | Refusa
             max_bandwidth_mbps=args.get("max_bandwidth_mbps"),
             max_latency_ms=args.get("max_latency_ms"),
             path=_known_path(args.get("path")),
+            isolated=args.get("isolated", False),
         )
     except KeyError as e:
         return Refusal(f"model used an unknown host or left out a field: {e}")
@@ -190,9 +198,10 @@ def describe_deployed(deployed: list[SliceSpec]) -> str:
     for s in deployed:
         cap = f", max {s.max_bandwidth_mbps:g}" if s.max_bandwidth_mbps else ""
         path = s.path or _TOPOLOGY.default_path
+        isolated = ", isolated" if s.isolated else ""
         lines.append(
             f"- {s.name}: {HOST_OF_IP.get(str(s.src_ip))} -> {HOST_OF_IP.get(str(s.dst_ip))},"
-            f" min {s.min_bandwidth_mbps:g} Mbit/s{cap}, {path} path"
+            f" min {s.min_bandwidth_mbps:g} Mbit/s{cap}, {path} path{isolated}"
         )
     return "\n".join(lines)
 

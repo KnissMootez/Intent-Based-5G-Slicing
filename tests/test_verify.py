@@ -2,7 +2,14 @@ import json
 import math
 
 from slicing.spec import QueueConfig, SliceSpec
-from slicing.verify import Result, ping_p95_ms, qos_command, received_mbps
+from slicing.verify import (
+    Result,
+    isolation_leaks,
+    ping_p95_ms,
+    qos_command,
+    received_mbps,
+    unreachable,
+)
 
 
 def make_slice(**overrides):
@@ -88,6 +95,28 @@ def test_qos_command_uses_the_queue_config_when_given():
     queues = {"s": QueueConfig(min_mbps=1.2, max_mbps=1.3)}
     cmd = " ".join(qos_command("s1-eth3", [make_slice(min_bandwidth_mbps=1)], queues))
     assert "other-config:min-rate=1200000 other-config:max-rate=1300000" in cmd
+
+
+ISOLATED = make_slice(isolated=True)  # 10.0.0.1 <-> 10.0.0.2
+IPS = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+
+
+def test_traffic_crossing_into_an_isolated_slice_is_a_leak():
+    reached = {("10.0.0.1", "10.0.0.2"), ("10.0.0.3", "10.0.0.1")}
+    assert isolation_leaks(reached, [ISOLATED]) == {"s": ["10.0.0.3 -> 10.0.0.1"]}
+    assert isolation_leaks(reached, [make_slice()]) == {}  # not isolated: allowed
+
+
+def test_a_leak_fails_the_slice():
+    assert not Result(ISOLATED, 9.0, isolation_leaks=["10.0.0.3 -> 10.0.0.1"]).passed
+    assert Result(ISOLATED, 9.0).passed
+
+
+def test_isolation_only_excuses_the_pairs_it_blocks():
+    isolated_pair = [("10.0.0.1", "10.0.0.2"), ("10.0.0.2", "10.0.0.1")]
+    assert unreachable(set(isolated_pair), IPS, [ISOLATED]) == []
+    assert unreachable(set(), IPS, [ISOLATED]) == isolated_pair  # its own pair must work
+    assert len(unreachable(set(), IPS, [])) == 6  # nothing isolated: every pair must work
 
 
 def test_calm_machine_passes_the_busy_check():

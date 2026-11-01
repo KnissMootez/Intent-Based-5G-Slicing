@@ -23,6 +23,7 @@ class SliceSpec(BaseModel):
     )
     max_latency_ms: float | None = Field(default=None, gt=0, description="p95 round-trip time")
     path: str | None = Field(default=None, description="named path; None = the default path")
+    isolated: bool = Field(default=False, description="its hosts can reach only each other")
 
     @model_validator(mode="after")
     def _consistent(self):
@@ -62,6 +63,14 @@ class SliceFile(BaseModel):
         pairs = [(s.src_ip, s.dst_ip) for s in self.slices]
         if len(pairs) != len(set(pairs)):
             raise ValueError("two slices on the same host pair cannot be told apart")
+        for s in self.slices:
+            for other in self.slices:
+                if (
+                    s.isolated
+                    and other is not s
+                    and {s.src_ip, s.dst_ip} & {other.src_ip, other.dst_ip}
+                ):
+                    raise ValueError(f"isolated slice {s.name} shares a host with {other.name}")
         unknown = set(self.queues) - {s.name for s in self.slices}
         if unknown:
             raise ValueError(f"queue config for unknown slice: {sorted(unknown)}")

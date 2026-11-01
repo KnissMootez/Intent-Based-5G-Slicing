@@ -7,7 +7,8 @@
       "queue_id": 1,
       "min_bandwidth_mbps": 10,
       "max_latency_ms": 10,
-      "path": "fast"
+      "path": "fast",
+      "isolated": true
     },
     {
       "name": "embb-h5-h6",

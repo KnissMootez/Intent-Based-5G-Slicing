@@ -1,0 +1,21 @@
+{
+  "slices": [
+    {
+      "name": "urllc-h1-h2",
+      "src_ip": "10.0.0.1",
+      "dst_ip": "10.0.0.2",
+      "queue_id": 1,
+      "min_bandwidth_mbps": 10,
+      "max_latency_ms": 10,
+      "path": "fast"
+    },
+    {
+      "name": "embb-h5-h6",
+      "src_ip": "10.0.0.5",
+      "dst_ip": "10.0.0.6",
+      "queue_id": 2,
+      "min_bandwidth_mbps": 40,
+      "path": "slow"
+    }
+  ]
+}

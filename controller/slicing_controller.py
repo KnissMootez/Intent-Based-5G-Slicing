@@ -15,7 +15,8 @@ Pipeline:
 Slices come from SLICES_FILE at startup and can be changed at runtime through
 a REST API (default port 8080, `--wsapi-port` to change):
     GET    /slices          list active slices
-    POST   /slices          add or replace: {"name", "src_ip", "dst_ip", "queue_id", "path"?}
+    POST   /slices          add or replace: {"name", "src_ip", "dst_ip", "queue_id", "path"?,
+                            "isolated"?}
     DELETE /slices/<name>   remove one
 
 Runs in the Ryu env (Python 3.9):
@@ -40,6 +41,7 @@ ALL_BITS = 0xFFFFFFFFFFFFFFFF
 # OpenFlow priorities: higher wins
 PRIO_ARP = 5000  # ARP to the controller, which answers it
 PRIO_SLICE = 1000  # slice traffic: queue + path
+PRIO_ISOLATION = 800  # anything else to or from an isolated slice's hosts: drop
 PRIO_BACKGROUND = 500  # best-effort test traffic pinned to a path
 PRIO_LOCAL = 30  # destination host is attached to this switch
 PRIO_ROUTE = 20  # destination + path -> next hop
@@ -96,11 +98,28 @@ class SlicingController(app_manager.RyuApp):
                 (slice_["dst_ip"], slice_["src_ip"]),
             ):
                 self.delete_flow(datapath, PRIO_SLICE, self.ip_pair(datapath, src, dst))
+            if slice_.get("isolated"):
+                for match in self.isolation_matches(datapath, slice_):
+                    self.delete_flow(datapath, PRIO_ISOLATION, match)
         self.logger.info("slice %s removed", name)
+
+    @staticmethod
+    def isolation_matches(datapath, slice_):
+        """All IP traffic from or to the slice's hosts; its own pair outranks these."""
+        parser = datapath.ofproto_parser
+        matches = []
+        for host in (slice_["src_ip"], slice_["dst_ip"]):
+            matches.append(parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, ipv4_src=host))
+            matches.append(parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP, ipv4_dst=host))
+        return matches
 
     def install_slice(self, datapath, slice_):
         """Forward direction: queue + path. Return direction: same path, no queue."""
         parser = datapath.ofproto_parser
+        if slice_.get("isolated"):
+            for match in self.isolation_matches(datapath, slice_):
+                # No instructions: OpenFlow drops the packet
+                self.add_flow(datapath, PRIO_ISOLATION, match, [], table_id=TABLE_CLASSIFY)
         pid = self.path_id(slice_)
         src, dst = slice_["src_ip"], slice_["dst_ip"]
         queue = [parser.OFPActionSetQueue(slice_["queue_id"])]
@@ -288,6 +307,8 @@ class SliceAPI(ControllerBase):
             slice_ = {field: body[field] for field in SLICE_FIELDS}
             if body.get("path"):
                 slice_["path"] = body["path"]
+            if body.get("isolated"):
+                slice_["isolated"] = True
             self.app.add_slice(slice_)
         except (ValueError, KeyError) as e:
             return json_response({"error": f"bad slice: {e}"}, status=400)

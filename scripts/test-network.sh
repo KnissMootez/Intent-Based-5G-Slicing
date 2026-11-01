@@ -3,6 +3,8 @@
 # No LLM involved, so its answers and outages cannot affect the result.
 #   slices/ci/must-pass.json   every target must be met
 #   slices/ci/must-fail.json   must be reported as failing: proves the verifier can say no
+#   no-isolation-rules.json    must-pass with the controller's drop rules left out: the
+#                              verifier must catch the leak
 set -uo pipefail
 
 IMAGE=slicing-network-test
@@ -16,7 +18,7 @@ verify() {
   for try in $(seq "$MAX_TRIES"); do
     docker run --rm --privileged -v /lib/modules:/lib/modules:ro \
       -v "$PWD/slices/ci:/app/slices/ci:ro" "$IMAGE" \
-      python -m slicing.verify "$1" --duration 5
+      python -m slicing.verify "$@" --duration 5
     code=$?
     [ "$code" -ne 2 ] && return "$code"
     echo "machine too busy (try $try of $MAX_TRIES), waiting 20 s"
@@ -33,6 +35,12 @@ echo "=== must fail ==="
 verify slices/ci/must-fail.json
 fail_code=$?
 
+echo "=== must catch the isolation leak ==="
+leak_output=$(mktemp)
+verify slices/ci/must-pass.json --controller-slices slices/ci/no-isolation-rules.json \
+  | tee "$leak_output"
+leak_code=${PIPESTATUS[0]}
+
 echo "=== result ==="
 status=0
 case "$pass_code" in
@@ -47,4 +55,9 @@ case "$fail_code" in
   2) echo "ERROR: machine too busy, impossible target was never measured"; status=1 ;;
   *) echo "ERROR: the test could not run (exit $fail_code), nothing was measured"; status=1 ;;
 esac
+if [ "$leak_code" -eq 1 ] && grep -q "isolation leak" "$leak_output"; then
+  echo "ok: the verifier caught traffic crossing into an isolated slice"
+else
+  echo "FAILED: isolation leak not reported (exit $leak_code)"; status=1
+fi
 exit "$status"

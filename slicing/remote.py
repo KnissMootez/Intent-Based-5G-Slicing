@@ -20,7 +20,8 @@ def parse_result(body: str, slices: list[SliceSpec]) -> tuple[list[Result], dict
         raise MachineBusy(data["busy"])
     specs = {s.name: s for s in slices}
     results = [
-        Result(specs[r["name"]], r["measured_mbps"], r["latency_ms"]) for r in data["results"]
+        Result(specs[r["name"]], r["measured_mbps"], r["latency_ms"], r["isolation_leaks"])
+        for r in data["results"]
     ]
     return results, data["flood_mbps"]
 

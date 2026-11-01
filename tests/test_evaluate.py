@@ -54,6 +54,12 @@ def test_each_kind_of_mistake_is_reported():
     assert check(EXPECT, False, SPEC) == ["not deployed, but should have been"]
 
 
+def test_isolation_is_checked_when_the_case_asks_for_it():
+    isolated = {"outcome": "deploy", "isolated": True}
+    assert check(isolated, True, {**SPEC, "isolated": True}) == []
+    assert check(isolated, True, {**SPEC, "isolated": False}) == ["isolated False instead of True"]
+
+
 def test_ranges_and_tolerance():
     vague = {"outcome": "deploy", "min_mbps": [0.1, 5]}
     assert check(vague, True, {**SPEC, "min_bandwidth_mbps": 1}) == []

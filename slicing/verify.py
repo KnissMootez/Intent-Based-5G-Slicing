@@ -7,7 +7,9 @@ configures the OVS queues on every path, then measures every slice while
 best-effort UDP floods saturate every path, in two phases:
   1. latency: ping each slice (p95 RTT, a lost ping counts as infinitely late)
   2. bandwidth: iperf3 on every slice at the same time
-Separate phases, so a slice's own bulk test does not delay its pings.
+Separate phases, so a slice's own bulk test does not delay its pings. Before both,
+every host pings every other host: isolated slices must be unreachable from outside,
+everything else must be reachable.
 Exit code 0 only if every slice meets every target.
 
     make verify SLICES=slices/stage1.json
@@ -22,7 +24,7 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.console import Console
@@ -73,6 +75,7 @@ class Result:
     spec: SliceSpec
     measured_mbps: float
     latency_ms: float | None = None  # p95 RTT, only measured if the spec has a target
+    isolation_leaks: list[str] = field(default_factory=list)  # "src -> dst" that got through
 
     @property
     def bandwidth_ok(self) -> bool:
@@ -88,10 +91,40 @@ class Result:
 
     @property
     def passed(self) -> bool:
-        return self.bandwidth_ok and self.latency_ok
+        return self.bandwidth_ok and self.latency_ok and not self.isolation_leaks
 
 
 # ------------------------------------------------------------------ pure parts
+
+
+def isolating_slice(src: str, dst: str, slices: list[SliceSpec]) -> SliceSpec | None:
+    """The isolated slice that forbids this traffic, if any."""
+    for s in slices:
+        hosts = {str(s.src_ip), str(s.dst_ip)}
+        if s.isolated and (src in hosts or dst in hosts) and {src, dst} != hosts:
+            return s
+    return None
+
+
+def isolation_leaks(reached: set[tuple[str, str]], slices: list[SliceSpec]) -> dict[str, list[str]]:
+    """Per isolated slice: the forbidden traffic that got through."""
+    leaks: dict[str, list[str]] = {}
+    for src, dst in sorted(reached):
+        if s := isolating_slice(src, dst, slices):
+            leaks.setdefault(s.name, []).append(f"{src} -> {dst}")
+    return leaks
+
+
+def unreachable(
+    reached: set[tuple[str, str]], ips: list[str], slices: list[SliceSpec]
+) -> list[tuple[str, str]]:
+    """Host pairs that should reach each other but did not."""
+    return [
+        (src, dst)
+        for src in ips
+        for dst in ips
+        if src != dst and (src, dst) not in reached and not isolating_slice(src, dst, slices)
+    ]
 
 
 def qos_command(
@@ -315,12 +348,28 @@ def calibrate(net, slices: list[SliceSpec], topology: topo.Topology) -> dict[str
     }
 
 
-def measure(net, slices: list[SliceSpec], duration: int) -> tuple[list[Result], dict[str, float]]:
+def ping_all(net) -> set[tuple[str, str]]:
+    """Every host pings every other host at once; returns the (src, dst) that got a reply."""
+    pings = {
+        (a.IP(), b.IP()): a.popen(["ping", "-c", "3", "-i", "0.2", "-W", "1", b.IP()])
+        for a in net.hosts
+        for b in net.hosts
+        if a is not b
+    }
+    for p in pings.values():
+        p.communicate()
+    return {pair for pair, p in pings.items() if p.returncode == 0}
+
+
+def measure(
+    net, slices: list[SliceSpec], duration: int, leaks: dict[str, list[str]] | None = None
+) -> tuple[list[Result], dict[str, float]]:
     """Returns slice results and the throughput each path's best-effort flood got."""
     hosts = {h.IP(): h for h in net.hosts}
+    leaks = leaks or {}
     latency = measure_latency(hosts, slices, duration)
     mbps, flood_mbps = measure_bandwidth(hosts, slices, duration)
-    results = [Result(s, mbps[s.name], latency.get(s.name)) for s in slices]
+    results = [Result(s, mbps[s.name], latency.get(s.name), leaks.get(s.name, [])) for s in slices]
     return results, flood_mbps
 
 
@@ -350,12 +399,13 @@ def run(
         setup += qos_commands(topology, slices, queues, TWIN_PREFIX)
         for cmd in setup:
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-        if net.pingAll(timeout=1) > 0:
-            raise RuntimeError("hosts cannot reach each other, see " + str(RYU_LOG))
+        reached = ping_all(net)
+        if missing := unreachable(reached, [h.IP() for h in net.hosts], slices):
+            raise RuntimeError(f"hosts cannot reach each other: {missing}, see {RYU_LOG}")
         if problem := busy_problem(calibrate(net, slices, topology)):
             raise MachineBusy(problem)
         console.print(f"measuring {len(slices)} slice(s) for {duration}s under UDP floods...")
-        return measure(net, slices, duration)
+        return measure(net, slices, duration, isolation_leaks(reached, slices))
     finally:
         net.stop()
         controller.terminate()
@@ -363,7 +413,12 @@ def run(
 
 def result_json(results: list[Result], flood_mbps: dict[str, float]) -> str:
     rows = [
-        {"name": r.spec.name, "measured_mbps": r.measured_mbps, "latency_ms": r.latency_ms}
+        {
+            "name": r.spec.name,
+            "measured_mbps": r.measured_mbps,
+            "latency_ms": r.latency_ms,
+            "isolation_leaks": r.isolation_leaks,
+        }
         for r in results
     ]
     return json.dumps({"results": rows, "flood_mbps": flood_mbps})
@@ -376,7 +431,7 @@ def _verdict(ok: bool) -> str:
 def print_results(results: list[Result], flood_mbps: dict[str, float]) -> None:
     topology = topo.load()
     table = Table(title=f"Slice verification (links {LINK_MBPS:g} Mbit/s, best-effort floods)")
-    for col in ("slice", "hosts", "path", "bandwidth", "latency p95", "result"):
+    for col in ("slice", "hosts", "path", "bandwidth", "latency p95", "isolation", "result"):
         table.add_column(col)
     for r in results:
         target = f">= {r.spec.min_bandwidth_mbps:g}"
@@ -392,9 +447,13 @@ def print_results(results: list[Result], flood_mbps: dict[str, float]) -> None:
             slice_path(r.spec, topology),
             f"{bandwidth} {_verdict(r.bandwidth_ok)}",
             f"{latency} {_verdict(r.latency_ok)}" if latency != "-" else latency,
+            _verdict(not r.isolation_leaks) if r.spec.isolated else "-",
             _verdict(r.passed),
         )
     console.print(table)
+    for r in results:
+        if r.isolation_leaks:
+            console.print(f"isolation leak in {r.spec.name}: {', '.join(r.isolation_leaks)}")
     for path, mbps in flood_mbps.items():
         console.print(f"best-effort flood on the {path} path got {mbps:.2f} Mbit/s")
 
@@ -404,6 +463,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("slices_file", type=Path)
     parser.add_argument("--duration", type=int, default=10, help="seconds per measurement")
     parser.add_argument("--json-out", type=Path, help="also write the result here")
+    parser.add_argument(
+        "--controller-slices",
+        type=Path,
+        help="give the controller this file instead (test: proves a missing rule gets caught)",
+    )
     args = parser.parse_args(argv)
 
     if os.geteuid() != 0:
@@ -412,7 +476,10 @@ def main(argv: list[str] | None = None) -> int:
     slice_file = load_slice_file(args.slices_file)
     try:
         results, flood_mbps = run(
-            args.slices_file, slice_file.slices, args.duration, slice_file.queues
+            args.controller_slices or args.slices_file,
+            slice_file.slices,
+            args.duration,
+            slice_file.queues,
         )
     except MachineBusy as e:
         console.print(f"[yellow]NOT MEASURED:[/] {e}")

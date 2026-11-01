@@ -246,6 +246,7 @@ def attempt_record(
         "latency_p95_ms": new.latency_ms,
         "bandwidth_ok": new.bandwidth_ok,
         "latency_ok": new.latency_ok,
+        "isolation_leaks": new.isolation_leaks,
         "existing_slices": [
             {"name": r.spec.name, "measured_mbps": round(r.measured_mbps, 3), "ok": r.passed}
             for r in existing
@@ -377,7 +378,7 @@ def _run_agent(intent: str, duration: int, replaces: str | None = None) -> Outco
     frozen = deployed_queues(deployed)
     queue = default_queue(spec, LINK_MBPS)
     targets = spec.model_dump(
-        include={"min_bandwidth_mbps", "max_bandwidth_mbps", "max_latency_ms"}
+        include={"min_bandwidth_mbps", "max_bandwidth_mbps", "max_latency_ms", "isolated"}
     )
 
     # Physics first: if the floor cannot fit on the wire, no measurement is needed
@@ -473,6 +474,20 @@ def _run_agent(intent: str, duration: int, replaces: str | None = None) -> Outco
             )
         if results and (broken := [r.spec.name for r in existing if not r.passed]):
             console.print(f"[red]would break deployed slice(s):[/] {', '.join(broken)}")
+        if leaks := [leak for r in results for leak in r.isolation_leaks]:
+            # Flow rules are not something the repair loop tunes: this is a bug, stop here
+            summary = f"not deployed, isolation leak: {', '.join(leaks)}"
+            console.print(f"[red]NOT DEPLOYED[/]: {summary}")
+            log({**base, "outcome": "isolation_leak"})
+            return Outcome(
+                False,
+                summary,
+                spec.name,
+                explanation,
+                history,
+                targets,
+                spec.model_dump(mode="json"),
+            )
         if attempt == MAX_ATTEMPTS:
             log({**base, "outcome": "out_of_attempts"})
             break
@@ -518,9 +533,10 @@ def print_deployed() -> None:
         q = queues[s.name]
         cap = f"-{s.max_bandwidth_mbps:g}" if s.max_bandwidth_mbps else "+"
         lat = f", <= {s.max_latency_ms:g} ms" if s.max_latency_ms else ""
+        isolated = ", isolated" if s.isolated else ""
         console.print(
             f"{s.name}: {s.src_ip} -> {s.dst_ip} via {s.path or topo.load().default_path},"
-            f" {s.min_bandwidth_mbps:g}{cap} Mbit/s{lat}"
+            f" {s.min_bandwidth_mbps:g}{cap} Mbit/s{lat}{isolated}"
             f" (queue {s.queue_id}: {q.min_mbps:.3f}-{q.max_mbps:.3f} on the wire)"
         )
 

@@ -33,3 +33,14 @@ What I noticed after each match.
 - One command: builds the network, starts the controller, floods the link with UDP, measures every slice, PASS/FAIL.
 - Slice on: **9.39 Mbit/s → PASS**. Control with the rule off: the UDP flood crushes TCP to **0.94 → FAIL**.
 - Problem: the slice starves best effort (flood got **0.16 Mbit/s**). A slice needs a ceiling too, not just a floor.
+
+## 2026-11-01 · Isolation
+
+- A slice can now be `isolated`: drop rules in table 0 (priority 800) block its hosts from every other host. Its own pair outranks them (priority 1000).
+- Rules on through the REST API, then every host pings every other: **90/90 reached -> 58/90 with the rules -> 90/90 after removing them**. The 32 lost are exactly the forbidden directions.
+- Controller given no drop rules, verifier still expecting isolation: it reports all 32 as leaks and fails the slice. So the check can say no.
+- A leak stops the agent straight away: queue rates can't fix a flow rule, so repair doesn't run.
+- ARP is still answered by the controller, so an isolated host can learn another host's MAC. No IP traffic crosses.
+- My machine was too busy (Docker stack floods at ~450% CPU) for a full run with the rules on. CI has to prove that one.
+- Eval set is now 23 cases, so the 21/21 result is out of date until the pipeline runs again.
+- Published `v0.1.0` images: pull never tested (private packages, skipped as not necessary). They don't include isolation.

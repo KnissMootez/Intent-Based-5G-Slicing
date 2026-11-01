@@ -205,3 +205,29 @@ def test_busy_machine_means_no_repair_and_no_deploy(tmp_path, monkeypatch):
     assert not outcome.deployed
     assert "not measured" in outcome.summary
     assert not deployed_file.exists()
+
+
+def test_isolation_leak_means_no_repair_and_no_deploy(tmp_path, monkeypatch):
+    import slicing.agent as agent_module
+
+    deployed_file = tmp_path / "deployed.json"
+    monkeypatch.setattr(agent_module, "DEPLOYED_FILE", deployed_file)
+    monkeypatch.setattr(agent_module, "CANDIDATE_FILE", tmp_path / "candidate.json")
+    monkeypatch.setattr(agent_module, "LOG_FILE", tmp_path / "log.jsonl")
+    spec = make_slice(max_bandwidth_mbps=None, path="fast", isolated=True)
+    monkeypatch.setattr(agent_module, "parse_intent", lambda *a, **k: (spec, "explained"))
+
+    def leaky(slices_file, slices, duration, queues):
+        leak = agent_module.verify.Result(slices[0], 50.0, 2.0, ["10.0.0.3 -> 10.0.0.1"])
+        return [leak], {}
+
+    def must_not_repair(*a, **k):
+        raise AssertionError("queue rates cannot fix a leak")
+
+    monkeypatch.setattr(agent_module.verify, "run", leaky)
+    monkeypatch.setattr(agent_module, "ask_for_repair", must_not_repair)
+
+    outcome = agent_module.run_agent("surgery", 10)
+    assert not outcome.deployed
+    assert "isolation leak: 10.0.0.3 -> 10.0.0.1" in outcome.summary
+    assert not deployed_file.exists()

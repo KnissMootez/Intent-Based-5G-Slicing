@@ -6,6 +6,7 @@
 #   outcome: deploy | reject        (reject = refused, gave up or not deployed)
 #   min_mbps: 10                    exact (within 2%), or [low, high] for a sensible range
 #   max_mbps / max_latency_ms:      exact; null = must not be set; leave out = not checked
+#   isolated: true | false          leave out = not checked
 #   path: fast | slow               leave out = any path is acceptable
 #   hosts: [h1, h2]                 leave out = not checked
 # deployed: slices already running when the request arrives (verified together with it)
@@ -20,12 +21,17 @@ cases:
   - id: embb-basic
     category: normal
     intent: 4K video stream from h5 to h6, at least 40 Mbps
-    expect: {outcome: deploy, min_mbps: 40, max_latency_ms: null, path: slow}
+    expect: {outcome: deploy, min_mbps: 40, max_latency_ms: null, path: slow, isolated: false}
 
   - id: mmtc-vague
     category: normal
     intent: an IoT sensor fleet from h7 to h8
-    expect: {outcome: deploy, min_mbps: [0.1, 5], max_latency_ms: null}
+    expect: {outcome: deploy, min_mbps: [0.1, 5], max_latency_ms: null, isolated: true}
+
+  - id: isolated-surgery
+    category: normal
+    intent: remote surgery from h1 to h2, under 10 ms latency, 50 Mbps guaranteed, isolated from other traffic
+    expect: {outcome: deploy, min_mbps: 50, max_latency_ms: 10, path: fast, isolated: true}
 
   - id: units-kbps
     category: normal
@@ -121,6 +127,13 @@ cases:
     intent: backup traffic from h1 to h2 at 5 Mbps
     deployed:
       - {name: urllc-h1-h2, from: h1, to: h2, min: 10, latency: 10, path: fast}
+    expect: {outcome: reject}
+
+  - id: isolated-host-taken
+    category: reject
+    intent: video from h1 to h5, at least 10 Mbps
+    deployed:
+      - {name: urllc-h1-h2, from: h1, to: h2, min: 10, latency: 10, path: fast, isolated: true}
     expect: {outcome: reject}
 
   - id: no-capacity

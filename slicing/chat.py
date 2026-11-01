@@ -147,6 +147,7 @@ def list_slices() -> dict:
                 "max_bandwidth_mbps": s.max_bandwidth_mbps,
                 "max_latency_ms": s.max_latency_ms,
                 "path": s.path or agent.topo.load().default_path,
+                "isolated": s.isolated,
             }
             for s in deployed.slices
         ]

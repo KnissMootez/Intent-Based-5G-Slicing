@@ -63,6 +63,11 @@ def test_path_is_passed_through_and_checked():
     assert "scenic" in unknown.reason
 
 
+def test_isolation_is_off_unless_the_model_sets_it():
+    assert to_spec("create_slice", SURGERY).isolated is False
+    assert to_spec("create_slice", {**SURGERY, "isolated": True}).isolated is True
+
+
 def test_the_model_sees_each_paths_delay_and_free_capacity():
     text = describe_paths({"slow": 41.8})
     assert "fast: round trip 2 ms, 100 of 100 Mbit/s free" in text

@@ -265,6 +265,7 @@ class LiveNetwork:
         for s in to_add:
             body = {"name": s.name, "src_ip": str(s.src_ip), "dst_ip": str(s.dst_ip)}
             body |= {"queue_id": s.queue_id, "path": slice_path(s, self.topology)}
+            body |= {"isolated": s.isolated}
             httpx.post(f"{API}/slices", json=body, timeout=5)
             self.traffic[s.name] = SliceTraffic(self.hosts, s)
             path = slice_path(s, self.topology)

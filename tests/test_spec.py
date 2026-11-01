@@ -43,3 +43,15 @@ def test_duplicate_slices_are_rejected(field):
     other = {**VALID, "name": "other", "queue_id": 2, field: VALID[field]}
     with pytest.raises(ValidationError, match=f"duplicate slice {field}"):
         SliceFile(slices=[VALID, other])
+
+
+SHARES_A_HOST = {**VALID, "name": "other", "queue_id": 2, "dst_ip": "10.0.0.6"}
+
+
+def test_an_isolated_slice_cannot_share_a_host():
+    with pytest.raises(ValidationError, match="shares a host"):
+        SliceFile(slices=[{**VALID, "isolated": True}, SHARES_A_HOST])
+
+
+def test_slices_may_share_a_host_when_neither_is_isolated():
+    assert len(SliceFile(slices=[VALID, SHARES_A_HOST]).slices) == 2
